@@ -938,7 +938,7 @@ static void web_present(uint32_t base, uint32_t w, uint32_t h, uint32_t pitch) {
 	if ((size_t)w * h > 4096 * 4096 / 16) return;
 	for (uint32_t y = 0; y < h; y++) memcpy(web_frame + 4 * w * y, G(base + 4 * pitch * y), 4 * w);
 	web_busy = 1;
-	MAIN_THREAD_ASYNC_EM_ASM({ Module.webShow($0, $1, $2); }, web_frame, w, h);
+	MAIN_THREAD_ASYNC_EM_ASM({ if (Module.webShow) Module.webShow($0, $1, $2); else Module._web_frame_done(); }, web_frame, w, h);
 }
 #endif
 void window_present(uint32_t base, uint32_t w, uint32_t h, uint32_t pitch) {

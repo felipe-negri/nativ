@@ -13,6 +13,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* weak: the Node runner links without WasmFS (NODERAWFS) and never calls these (no RECOMP_WEB_BASE there) */
+__attribute__((weak)) backend_t wasmfs_create_fetch_backend(const char *base_url, uint32_t chunk_size);
+__attribute__((weak)) backend_t wasmfs_create_memory_backend(void);
+__attribute__((weak)) int wasmfs_create_directory(const char *path, mode_t mode, backend_t backend);
+
 static void mkdirs(char *path) {   /* every folder above the file at path */
 	for (char *p = path + 1; *p; p++)
 		if (*p == '/') { *p = 0; mkdir(path, 0777); *p = '/'; }

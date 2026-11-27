@@ -481,6 +481,10 @@ static SDL_GPUShader *make_shader(SpirvModule *m, int is_fragment, int nsmp, int
 	} else
 #endif
 	{ code = m->words; code_size = 4 * (size_t)m->nwords; fmt = SDL_GPU_SHADERFORMAT_SPIRV; }
+	/* RECOMP_GPU_DUMP_SPV=dir: each shader's SPIR-V, as <dir>/<addr>_<stage>_<words>.spv (the web build's shader translation is tested on these) */
+	{ static const char *dd; static int dd_read; if (!dd_read) { dd = getenv("RECOMP_GPU_DUMP_SPV"); dd_read = 1; }
+	  if (dd) { char path[512]; snprintf(path, sizeof path, "%s/%08x_%s_%u.spv", dd, addr, is_fragment ? "frag" : "vert", (unsigned)m->nwords);
+	    FILE *f = fopen(path, "wb"); if (f) { fwrite(m->words, 4, m->nwords, f); fclose(f); } } }
 	SDL_GPUShaderCreateInfo ci = {0};
 	ci.code = code; ci.code_size = code_size; ci.entrypoint = entry; ci.format = fmt;
 	ci.stage = is_fragment ? SDL_GPU_SHADERSTAGE_FRAGMENT : SDL_GPU_SHADERSTAGE_VERTEX;

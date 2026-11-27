@@ -2276,6 +2276,7 @@ SpirvModule usse_spirv_translate(const UsseProgram *prog, const UsseVertexLayout
 		uint32_t vstruct = nid(s); INS(&s->types, 30, vstruct, rtarr);
 		INS(&s->decos, SpvOpDecorate, vstruct, SpvDecorationBlock);
 		INS(&s->decos, SpvOpMemberDecorate, vstruct, 0, SpvDecorationOffset, 0);
+		INS(&s->decos, SpvOpMemberDecorate, vstruct, 0, 24 /*NonWritable*/);   /* (only ever read: WebGPU refuses a writable storage buffer in a vertex stage) */
 		g.var_vin = global_var(s, t_ptr(s, 12 /*StorageBuffer*/, vstruct), 12, 0);
 		INS(&s->decos, SpvOpDecorate, g.var_vin, SpvDecorationDescriptorSet, 0);
 		INS(&s->decos, SpvOpDecorate, g.var_vin, SpvDecorationBinding, (uint32_t)g.nsmp);

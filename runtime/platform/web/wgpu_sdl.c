@@ -37,15 +37,16 @@ char *web_spirv_to_wgsl(const uint32_t *words, size_t nwords, char **err);   /* 
 
 /* ---- the objects */
 struct SDL_GPUDevice { int dummy; };
+static _Atomic uint32_t next_uid = 1;   /* (a unique id per texture, buffer and sampler: the bind group cache's keys) */
 struct SDL_GPUTexture {
-	WGPUTexture tex; WGPUTextureView view;   /* view: the whole texture, for sampling */
+	uint32_t uid; WGPUTexture tex; WGPUTextureView view;   /* view: the whole texture, for sampling */
 	WGPUTextureFormat wfmt; SDL_GPUTextureFormat sfmt; SDL_GPUTextureType type;
 	uint32_t w, h, layers, levels, usage;
 	struct { uint32_t level, layer; WGPUTextureView v; } rv[8]; int nrv;   /* render views (a level and layer each) */
 };
-struct SDL_GPUBuffer { WGPUBuffer buf; uint32_t size; };
+struct SDL_GPUBuffer { WGPUBuffer buf; uint32_t size, uid; };
 struct SDL_GPUTransferBuffer { uint8_t *mem; uint32_t size; };
-struct SDL_GPUSampler { WGPUSampler s; };
+struct SDL_GPUSampler { WGPUSampler s; uint32_t uid; };
 typedef enum { B_NONE, B_TEX, B_SAMPLER, B_STORAGE, B_UNIFORM } BindKind;
 typedef struct { BindKind kind; WGPUTextureViewDimension dim; WGPUTextureSampleType st; WGPUSamplerBindingType sbt; } BindInfo;
 struct SDL_GPUShader {
@@ -56,7 +57,7 @@ struct SDL_GPUGraphicsPipeline {
 	WGPURenderPipeline p; WGPUBindGroupLayout bgl[4]; WGPUBindGroup ubg[2];   /* ubg: groups 1 and 3, the uniform ring */
 	BindInfo res[2][SAMPLER_OFFSET * 2]; uint32_t nubuf[2];
 };
-struct SDL_GPUFence { _Atomic int done; _Atomic int pending; _Atomic int owners; };   /* owners: the caller and the GPU side; the last to let go frees it */
+struct SDL_GPUFence { _Atomic int done; _Atomic int pending; _Atomic int owners; uint64_t t_submit; };   /* owners: the caller and the GPU side; the last to let go frees it */
 typedef struct { WGPUBuffer buf; uint8_t *dst; uint32_t rows, row_bytes, pitch, depth, dst_pitch, dst_rows_per_layer; } Readback;
 struct SDL_GPUCommandBuffer {
 	WGPUCommandEncoder enc; WGPURenderPassEncoder rp;
@@ -71,26 +72,31 @@ struct SDL_GPUCommandBuffer {
 
 static struct {
 	pthread_t thr; int up; WGPUInstance inst; WGPUAdapter adapter; WGPUDevice dev; WGPUQueue queue;
-	WGPUBuffer ring; uint32_t ring_at;
+	WGPUBuffer ring; uint32_t ring_at; uint8_t *ring_cpu;   /* ring_cpu: this replay's uniforms, written to the ring in one go at its submit */
 	WGPUFeatureName feats[16]; int nfeats;
 	WGPUSampler blit_smp[2]; WGPUShaderModule blit_mod;
 	struct { WGPUTextureFormat f; WGPURenderPipeline p; } blit_p[16]; int nblit;
 } g;
 
 /* RECOMP_WGPU_STATS=1: a line every 2 s of where the time went (replay on the GPU thread, waits for fences, uploads) */
-static struct { _Atomic uint64_t replay_us, wait_us, proxy_us, proxies, up_bytes, cmds, submits, uploads, readbacks, rb_bytes, binds; uint64_t t0; int on; } st;
+static struct { _Atomic uint64_t replay_us, wait_us, proxy_us, proxies, fence_lat_us, fence_lat_max, fences, up_bytes, cmds, submits, uploads, readbacks, rb_bytes, binds; uint64_t t0; int on; } st;
 static void stats_tick(void) {
 	if (!st.on) return;
 	const uint64_t now = (uint64_t)(emscripten_get_now() * 1000.0);
 	if (!st.t0) { st.t0 = now; return; }
 	if (now - st.t0 < 2000000) return;
+	if (st.fences) fprintf(stderr, "wgpu fences /2s: %llu, submit to done avg %.1f ms, max %.1f ms\n", (unsigned long long)st.fences, st.fence_lat_us / 1000.0 / st.fences, st.fence_lat_max / 1000.0);
+	st.fences = st.fence_lat_us = st.fence_lat_max = 0;
 	fprintf(stderr, "wgpu stats /2s: %llu calls to the GPU thread %.0f ms, %llu submits, %llu cmds, replay %.0f ms, fence waits %.0f ms, %llu uploads (%.1f MB), %llu read-backs (%.1f MB), %llu bind groups\n",
 		(unsigned long long)st.proxies, st.proxy_us / 1000.0, (unsigned long long)st.submits, (unsigned long long)st.cmds, st.replay_us / 1000.0, st.wait_us / 1000.0, (unsigned long long)st.uploads, st.up_bytes / 1048576.0,
 		(unsigned long long)st.readbacks, st.rb_bytes / 1048576.0, (unsigned long long)st.binds);
 	st.t0 = now; st.proxies = st.proxy_us = st.replay_us = st.wait_us = st.up_bytes = st.cmds = st.submits = st.uploads = st.readbacks = st.rb_bytes = st.binds = 0;
 }
 static uint64_t now_us(void) { return (uint64_t)(emscripten_get_now() * 1000.0); }
-static uint64_t st_binds;   /* (GPU thread: bind groups made this replay) */
+static uint64_t st_binds;
+/* made bind groups, kept (direct-mapped by a hash of what they bind; a slot's old group is let go when another lands there) */
+#define BG_CACHE 8192
+static struct { WGPUBindGroupLayout l; uint32_t n, key[SAMPLER_OFFSET * 2 * 2]; WGPUBindGroup bg; } bgc[BG_CACHE];   /* (GPU thread: bind groups made this replay) */
 
 /* ---- the GPU thread */
 /* (an asynchronous proxy and our own wait: emscripten_proxy_sync reported some calls as cancelled from this thread, which
@@ -143,7 +149,7 @@ static void start_device(em_proxying_ctx *ctx, void *x) {
 static void make_ring(void *x) {
 	(void)x;
 	WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = RING_SIZE; bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-	g.ring = wgpuDeviceCreateBuffer(g.dev, &bd);
+	g.ring = wgpuDeviceCreateBuffer(g.dev, &bd); g.ring_cpu = calloc(1, RING_SIZE);
 }
 
 static SDL_GPUDevice the_device;
@@ -264,7 +270,7 @@ SDL_GPUTexture *WSDL_CreateGPUTexture(SDL_GPUDevice *d, const SDL_GPUTextureCrea
 	(void)d;
 	WGPUTextureFormat f = wfmt(ci->format);
 	if (f == WGPUTextureFormat_Undefined) { fprintf(stderr, "wgpu: texture format %d not mapped\n", (int)ci->format); return 0; }
-	SDL_GPUTexture *t = calloc(1, sizeof *t);
+	SDL_GPUTexture *t = calloc(1, sizeof *t); t->uid = atomic_fetch_add(&next_uid, 1);
 	t->wfmt = f; t->sfmt = ci->format; t->type = ci->type; t->w = ci->width; t->h = ci->height;
 	t->layers = ci->layer_count_or_depth ? ci->layer_count_or_depth : 1; t->levels = ci->num_levels ? ci->num_levels : 1; t->usage = ci->usage;
 	TexArgs x = { ci, t }; on_gpu(tex_create, &x);
@@ -301,7 +307,7 @@ static void buf_create(void *a) {
 }
 SDL_GPUBuffer *WSDL_CreateGPUBuffer(SDL_GPUDevice *d, const SDL_GPUBufferCreateInfo *ci) {
 	(void)d;
-	SDL_GPUBuffer *b = calloc(1, sizeof *b); b->size = ci->size;
+	SDL_GPUBuffer *b = calloc(1, sizeof *b); b->size = ci->size; b->uid = atomic_fetch_add(&next_uid, 1);
 	BufArgs x = { ci, b }; on_gpu(buf_create, &x);
 	if (!b->buf) { free(b); return 0; }
 	return b;
@@ -337,7 +343,7 @@ static void smp_create(void *a) {
 	x->s->s = wgpuDeviceCreateSampler(g.dev, &sd);
 }
 SDL_GPUSampler *WSDL_CreateGPUSampler(SDL_GPUDevice *d, const SDL_GPUSamplerCreateInfo *ci) {
-	(void)d; SDL_GPUSampler *s = calloc(1, sizeof *s); SmpArgs x = { ci, s }; on_gpu(smp_create, &x); return s;
+	(void)d; SDL_GPUSampler *s = calloc(1, sizeof *s); s->uid = atomic_fetch_add(&next_uid, 1); SmpArgs x = { ci, s }; on_gpu(smp_create, &x); return s;
 }
 static void smp_release(void *a) { wgpuSamplerRelease(((SDL_GPUSampler *)a)->s); }
 void WSDL_ReleaseGPUSampler(SDL_GPUDevice *d, SDL_GPUSampler *s) { (void)d; if (!s) return; on_gpu(smp_release, s); free(s); }
@@ -533,7 +539,9 @@ static void drop_later(SDL_GPUCommandBuffer *c, WGPUBuffer b) {
 typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUFence *f; } SubArgs;
 static void fence_unref(SDL_GPUFence *f) { if (atomic_fetch_sub(&f->owners, 1) == 1) free(f); }
 static void fence_step(SDL_GPUFence *f) {   /* one of the fence's waits done: the work, or a read-back */
-	if (atomic_fetch_sub(&f->pending, 1) == 1) { atomic_store(&f->done, 1); emscripten_futex_wake((void *)&f->done, INT32_MAX); fence_unref(f); }
+	if (atomic_fetch_sub(&f->pending, 1) == 1) {
+		const uint64_t lat = now_us() - f->t_submit; st.fences++; st.fence_lat_us += lat; if (lat > st.fence_lat_max) st.fence_lat_max = lat;
+		atomic_store(&f->done, 1); emscripten_futex_wake((void *)&f->done, INT32_MAX); fence_unref(f); }
 }
 typedef struct { Readback r; SDL_GPUFence *f; } MapJob;
 static void on_mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *a, void *b) {
@@ -558,10 +566,11 @@ static void cb_submit(void *a) {   /* (GPU thread) the recording replayed into a
 	for (int i = 0; i < c->nrb; i++) st.rb_bytes += (uint64_t)c->rb[i].pitch * c->rb[i].rows * c->rb[i].depth;
 	if (c->rp) { wgpuRenderPassEncoderEnd(c->rp); wgpuRenderPassEncoderRelease(c->rp); c->rp = 0; }
 	WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(c->enc, 0);
+	if (g.ring_at) wgpuQueueWriteBuffer(g.queue, g.ring, 0, g.ring_cpu, g.ring_at);   /* (every draw's uniforms, ahead of the work: one write, not one a draw) */
 	wgpuQueueSubmit(g.queue, 1, &cmd);
 	wgpuCommandBufferRelease(cmd); wgpuCommandEncoderRelease(c->enc);
 	g.ring_at = 0;   /* (the ring's writes so far are queued ahead of the work that reads them) */
-	if (x->f) atomic_store(&x->f->pending, 1 + c->nrb);
+	if (x->f) { atomic_store(&x->f->pending, 1 + c->nrb); x->f->t_submit = now_us(); }
 	for (int i = 0; i < c->nrb; i++) {
 		MapJob *j = malloc(sizeof *j); j->r = c->rb[i]; j->f = x->f;
 		wgpuBufferMapAsync(j->r.buf, WGPUMapMode_Read, 0, (size_t)j->r.pitch * j->r.rows * j->r.depth, (WGPUBufferMapCallbackInfo){ .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_mapped, .userdata1 = j });
@@ -572,12 +581,19 @@ static void cb_submit(void *a) {   /* (GPU thread) the recording replayed into a
 	stats_tick();
 }
 static void cb_free(SDL_GPUCommandBuffer *c) { free(c->rb); free(c->drop); free(c->cmd); free(c); }
-bool WSDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer *c) {
-	/* a submit without a fence still copies its read-backs out (nothing waits on them: the runtime always takes a fence for those) */
-	SubArgs x = { c, 0 }; on_gpu(cb_submit, &x); cb_free(c); return true;
+static void cb_submit_async(void *a) { SubArgs *x = a; cb_submit(x); cb_free(x->c); free(x); }
+/* the submit goes to the GPU thread without waiting for it (the calls after it reach that thread after it, in order). A fence
+ * is waited on through its flag, so a wait made before the replay has even run just waits longer */
+static void submit(SDL_GPUCommandBuffer *c, SDL_GPUFence *f) {
+	SubArgs *x = malloc(sizeof *x); x->c = c; x->f = f;
+	if (pthread_equal(pthread_self(), g.thr)) { cb_submit_async(x); return; }
+	if (f) atomic_store(&f->pending, 1);   /* (not done until the replay sets the real count) */
+	if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), g.thr, cb_submit_async, x)) { fprintf(stderr, "wgpu: a submit was refused\n"); cb_free(c); free(x); }
+	st.proxies++;
 }
+bool WSDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer *c) { submit(c, 0); return true; }
 SDL_GPUFence *WSDL_SubmitGPUCommandBufferAndAcquireFence(SDL_GPUCommandBuffer *c) {
-	SDL_GPUFence *f = calloc(1, sizeof *f); atomic_store(&f->owners, 2); SubArgs x = { c, f }; on_gpu(cb_submit, &x); cb_free(c); return f;
+	SDL_GPUFence *f = calloc(1, sizeof *f); atomic_store(&f->owners, 2); submit(c, f); return f;
 }
 bool WSDL_QueryGPUFence(SDL_GPUDevice *d, SDL_GPUFence *f) { (void)d; return atomic_load(&f->done) != 0; }
 bool WSDL_WaitForGPUFences(SDL_GPUDevice *d, bool all, SDL_GPUFence *const *f, Uint32 n) {
@@ -795,23 +811,33 @@ static void flush_binds(SDL_GPUCommandBuffer *c) {   /* (GPU thread) the bind gr
 	SDL_GPUGraphicsPipeline *p = c->pipe; if (!p) return;
 	for (int st = 0; st < 2; st++) {
 		if (c->res_dirty[st]) {
-			WGPUBindGroupEntry e[SAMPLER_OFFSET * 2]; int n = 0;
+			WGPUBindGroupEntry e[SAMPLER_OFFSET * 2]; int n = 0; uint32_t key[SAMPLER_OFFSET * 2 * 2];
 			int nsmp = 0; for (int k = 0; k < SAMPLER_OFFSET; k++) if (p->res[st][k].kind == B_TEX) nsmp = k + 1;   /* (storage buffers follow the samplers' bindings: usse_spirv.c, SDL_GPU's order) */
 			for (int b = 0; b < SAMPLER_OFFSET * 2; b++) {
 				const BindInfo *r = &p->res[st][b]; if (r->kind == B_NONE || r->kind == B_UNIFORM) continue;
 				WGPUBindGroupEntry x = WGPU_BIND_GROUP_ENTRY_INIT; x.binding = (uint32_t)b;
-				if (r->kind == B_TEX) { SDL_GPUTexture *t = b < MAX_SLOTS ? c->smp[st][b].texture : 0; if (!t) goto skip; x.textureView = t->view; }
-				else if (r->kind == B_SAMPLER) { SDL_GPUSampler *s = b - SAMPLER_OFFSET >= 0 && b - SAMPLER_OFFSET < MAX_SLOTS ? c->smp[st][b - SAMPLER_OFFSET].sampler : 0; if (!s) goto skip; x.sampler = s->s; }
-				else { const int slot = b - nsmp; SDL_GPUBuffer *sb = slot >= 0 && slot < MAX_SLOTS ? c->sbuf[st][slot] : 0; if (!sb) goto skip; x.buffer = sb->buf; x.offset = 0; x.size = WGPU_WHOLE_SIZE; }
+				uint32_t uid;
+				if (r->kind == B_TEX) { SDL_GPUTexture *t = b < MAX_SLOTS ? c->smp[st][b].texture : 0; if (!t) goto skip; x.textureView = t->view; uid = t->uid; }
+				else if (r->kind == B_SAMPLER) { SDL_GPUSampler *s = b - SAMPLER_OFFSET >= 0 && b - SAMPLER_OFFSET < MAX_SLOTS ? c->smp[st][b - SAMPLER_OFFSET].sampler : 0; if (!s) goto skip; x.sampler = s->s; uid = s->uid; }
+				else { const int slot = b - nsmp; SDL_GPUBuffer *sb = slot >= 0 && slot < MAX_SLOTS ? c->sbuf[st][slot] : 0; if (!sb) goto skip; x.buffer = sb->buf; x.offset = 0; x.size = WGPU_WHOLE_SIZE; uid = sb->uid; }
+				key[2 * n] = (uint32_t)b; key[2 * n + 1] = uid;
 				e[n++] = x;
 				continue;
 			skip: { static int said; if (said++ < 10) fprintf(stderr, "wgpu: draw without its binding %d (stage %d)\n", b, st); }
 				return;
 			}
-			WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT; d.layout = p->bgl[st * 2]; d.entryCount = (size_t)n; d.entries = e;
-			WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g.dev, &d); st_binds++;
+			uint32_t h = (uint32_t)(uintptr_t)p->bgl[st * 2] * 2654435761u;
+			for (int i = 0; i < 2 * n; i++) h = (h ^ key[i]) * 16777619u;
+			h %= BG_CACHE;
+			WGPUBindGroup bg;
+			if (bgc[h].bg && bgc[h].l == p->bgl[st * 2] && bgc[h].n == (uint32_t)n && !memcmp(bgc[h].key, key, sizeof key[0] * 2 * (size_t)n)) bg = bgc[h].bg;
+			else {
+				WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT; d.layout = p->bgl[st * 2]; d.entryCount = (size_t)n; d.entries = e;
+				bg = wgpuDeviceCreateBindGroup(g.dev, &d); st_binds++;
+				if (bgc[h].bg) wgpuBindGroupRelease(bgc[h].bg);
+				bgc[h].bg = bg; bgc[h].l = p->bgl[st * 2]; bgc[h].n = (uint32_t)n; memcpy(bgc[h].key, key, sizeof key[0] * 2 * (size_t)n);
+			}
 			wgpuRenderPassEncoderSetBindGroup(c->rp, (uint32_t)st * 2, bg, 0, 0);
-			wgpuBindGroupRelease(bg);
 			c->res_dirty[st] = 0;
 		}
 		if (c->ubo_dirty[st]) {
@@ -820,7 +846,7 @@ static void flush_binds(SDL_GPUCommandBuffer *c) {   /* (GPU thread) the bind gr
 				if (g.ring_at + UBO_BIND > RING_SIZE) { static int said; if (!said++) fprintf(stderr, "wgpu: the uniform ring went round within a command buffer\n"); g.ring_at = 0; }
 				offs[s] = g.ring_at;
 				const uint32_t len = (c->ubo_len[st][s] + 3u) & ~3u;
-				if (len) wgpuQueueWriteBuffer(g.queue, g.ring, g.ring_at, c->ubo[st][s], len);
+				if (len) memcpy(g.ring_cpu + g.ring_at, c->ubo[st][s], len);
 				g.ring_at += UBO_BIND;   /* (256-aligned: the dynamic offset's rule) */
 			}
 			wgpuRenderPassEncoderSetBindGroup(c->rp, (uint32_t)st * 2 + 1, p->ubg[st], p->nubuf[st], offs);

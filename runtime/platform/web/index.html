@@ -17,10 +17,20 @@ const status = document.getElementById('status'), canvas = document.getElementBy
 let ctx = null;
 let frames = 0, last = performance.now(), fps = '';
 const log = [];
+// the program's whole log, kept for a bug report: Ctrl+Shift+L saves it as a file (the first errors are the ones that matter)
+const fullLog = [];
+function keep(t) { if (fullLog.length < 200000) fullLog.push(t); }
+addEventListener('keydown', e => {
+  if (e.ctrlKey && e.shiftKey && e.code === 'KeyL') {
+    e.preventDefault();
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([fullLog.join('\n')], { type: 'text/plain' }));
+    a.download = 'nativ-web-log.txt'; a.click();
+  }
+}, true);
 function say(t) { log.push(t); if (log.length > 6) log.shift(); status.textContent = (fps ? fps + '\n' : '') + log.join('\n'); }
 var Module = {
   print: t => { console.log(t); },
-  printErr: t => { console.log(t); if (/^web:|frame \d|error|abort/i.test(t)) say(t); },
+  printErr: t => { console.log(t); keep(t); if (/^web:|frame \d|error|abort/i.test(t)) say(t); },
   webShow(ptr, w, h) {
     ctx = ctx || canvas.getContext('2d');
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }

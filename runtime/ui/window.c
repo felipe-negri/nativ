@@ -923,9 +923,30 @@ static void overlay_dump_maybe(uint32_t base, uint32_t w, uint32_t h, uint32_t p
 	free(tmp);
 	SDL_ReleaseGPUTransferBuffer(gpu, down); SDL_ReleaseGPUTransferBuffer(gpu, up); SDL_ReleaseGPUTexture(gpu, tex);
 }
+#ifdef __EMSCRIPTEN__
+/* the web build (runtime/platform/web): no SDL window; the software frame goes to the page's canvas and the page's input
+ * comes in here. The page draws the frame on the browser's main thread from a copy (the guest's buffer keeps changing),
+ * one at a time: a frame finished while the page is still drawing the last one is skipped. */
+#include <emscripten.h>
+static uint8_t *web_frame; static volatile int web_busy;
+EMSCRIPTEN_KEEPALIVE void web_frame_done(void) { web_busy = 0; }
+EMSCRIPTEN_KEEPALIVE void web_touch(int down, int x, int y) { touch_x = x; touch_y = y; touch_down = down; }   /* front panel, 0-1919 x 0-1087 */
+EMSCRIPTEN_KEEPALIVE void web_pad(uint32_t b, int lx, int ly, int rx, int ry) { buttons = b; sticks[0] = lx; sticks[1] = ly; sticks[2] = rx; sticks[3] = ry; }
+static void web_present(uint32_t base, uint32_t w, uint32_t h, uint32_t pitch) {
+	if (web_busy) return;
+	if (!web_frame) web_frame = malloc(4 * 4096 * 4096 / 16);   /* (960x544 and up to 2048x2048) */
+	if ((size_t)w * h > 4096 * 4096 / 16) return;
+	for (uint32_t y = 0; y < h; y++) memcpy(web_frame + 4 * w * y, G(base + 4 * pitch * y), 4 * w);
+	web_busy = 1;
+	MAIN_THREAD_ASYNC_EM_ASM({ Module.webShow($0, $1, $2); }, web_frame, w, h);
+}
+#endif
 void window_present(uint32_t base, uint32_t w, uint32_t h, uint32_t pitch) {
 	if (!w || !h || w > 4096 || h > 4096) return;
 	overlay_dump_maybe(base, w, h, pitch);
+#ifdef __EMSCRIPTEN__
+	web_present(base, w, h, pitch);
+#endif
 	if (!active) return;
 	pthread_mutex_lock(&lock);
 	gnew = 0; gshow = -1;   /* a software frame supersedes any GPU one */

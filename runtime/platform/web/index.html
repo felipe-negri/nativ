@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nativ (web)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 13px system-ui, sans-serif; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { width: 100%; height: 100%; object-fit: contain; image-rendering: auto; touch-action: none; }
+  #status { position: fixed; left: 8px; bottom: 6px; opacity: .7; white-space: pre; pointer-events: none; }
+</style></head>
+<body>
+<div id="wrap"><canvas id="screen" width="960" height="544"></canvas></div>
+<div id="status">loading…</div>
+<script>
+// the program (game_web.js) draws each finished frame through Module.webShow (window.c web_present) and reads the page's
+// input through web_touch / web_pad; Module.webRun is run.json, its argv and environment (pre.js)
+const status = document.getElementById('status'), canvas = document.getElementById('screen'), ctx = canvas.getContext('2d');
+let frames = 0, last = performance.now(), fps = '';
+const log = [];
+function say(t) { log.push(t); if (log.length > 6) log.shift(); status.textContent = (fps ? fps + '\n' : '') + log.join('\n'); }
+var Module = {
+  print: t => { console.log(t); },
+  printErr: t => { console.log(t); if (/^web:|frame \d|error|abort/i.test(t)) say(t); },
+  webShow(ptr, w, h) {
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    const img = new ImageData(w, h); img.data.set(Module.HEAPU8.subarray(ptr, ptr + 4 * w * h));
+    for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;   // (the Vita's alpha isn't the screen's)
+    ctx.putImageData(img, 0, 0);
+    Module._web_frame_done();
+    frames++; const now = performance.now();
+    if (now - last > 2000) { fps = (frames * 1000 / (now - last)).toFixed(2) + ' fps'; frames = 0; last = now; say(''); log.pop(); }
+  },
+};
+// the front touch panel from the mouse or a finger: 0-1919 x 0-1087 over the picture
+function touch(e, down) {
+  const r = canvas.getBoundingClientRect(), s = Math.min(r.width / canvas.width, r.height / canvas.height);
+  const w = canvas.width * s, h = canvas.height * s, x0 = r.left + (r.width - w) / 2, y0 = r.top + (r.height - h) / 2;
+  const x = Math.round((e.clientX - x0) / w * 1919), y = Math.round((e.clientY - y0) / h * 1087);
+  if (Module._web_touch) Module._web_touch(down ? 1 : 0, Math.max(0, Math.min(1919, x)), Math.max(0, Math.min(1087, y)));
+}
+let held = false;
+canvas.addEventListener('pointerdown', e => { held = true; canvas.setPointerCapture(e.pointerId); touch(e, true); });
+canvas.addEventListener('pointermove', e => { if (held) touch(e, true); });
+canvas.addEventListener('pointerup', e => { held = false; touch(e, false); });
+// the keyboard as the Vita's buttons (window.c's defaults): arrows, Space Cross, C Circle, F Square, E Triangle, Enter Start, Tab Select, Q/R L/R
+const keys = { ArrowUp: 0x10, ArrowRight: 0x20, ArrowDown: 0x40, ArrowLeft: 0x80, Space: 0x4000, KeyC: 0x2000, KeyF: 0x8000, KeyE: 0x1000,
+  Enter: 0x8, Tab: 0x1, KeyQ: 0x100, KeyR: 0x200 };
+let buttons = 0;
+function pad() { if (Module._web_pad) Module._web_pad(buttons, 128, 128, 128, 128); }
+addEventListener('keydown', e => { if (keys[e.code]) { buttons |= keys[e.code]; pad(); e.preventDefault(); } });
+addEventListener('keyup', e => { if (keys[e.code]) { buttons &= ~keys[e.code]; pad(); e.preventDefault(); } });
+fetch('run.json').then(r => r.json()).then(run => {
+  Module.webRun = run; Module.arguments = run.argv;
+  if (!crossOriginIsolated) say('not cross-origin isolated: threads need COOP/COEP');
+  const s = document.createElement('script'); s.src = 'game_web.js'; document.body.appendChild(s);
+  say('loading the program…');
+});
+</script>
+</body></html>

@@ -863,7 +863,13 @@ static void builtin_env(void) {
 	if (n) fprintf(stderr, "    the game's built-in settings applied: %d (its pack's RUN_ENV; RECOMP_NO_RUN_ENV=1 skips them)\n", n);
 #endif
 }
+#ifdef __EMSCRIPTEN__
+void web_setup(void);   /* runtime/platform/web/web.c: the game's files over HTTP */
+#endif
 int main(int argc, char **argv) {
+#ifdef __EMSCRIPTEN__
+	web_setup();
+#endif
 	builtin_env();
 #ifdef __linux__
 	/* RECOMP_DEBUGGABLE=1: let any process attach a debugger (Yama ptrace_scope 1 only allows the

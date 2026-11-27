@@ -1,0 +1,65 @@
+/* The web build's SDL_GPU (runtime/platform/web/wgpu_sdl.c): SDL has no WebGPU backend, so every SDL_GPU call the runtime
+ * makes is renamed to ours, forced into every web-build file (-include, after web_compat.h). SDL's own SDL_GPU functions stay
+ * in its library, unused. */
+#pragma once
+#ifdef __cplusplus
+#define WSDL_SKIP   /* (Dear ImGui's SDL_GPU backend and the overlay: the overlay is off on the web, they keep SDL's) */
+#endif
+#ifndef WSDL_SKIP
+#define SDL_AcquireGPUCommandBuffer WSDL_AcquireGPUCommandBuffer
+#define SDL_BeginGPUCopyPass WSDL_BeginGPUCopyPass
+#define SDL_BeginGPURenderPass WSDL_BeginGPURenderPass
+#define SDL_BindGPUFragmentSamplers WSDL_BindGPUFragmentSamplers
+#define SDL_BindGPUFragmentStorageBuffers WSDL_BindGPUFragmentStorageBuffers
+#define SDL_BindGPUGraphicsPipeline WSDL_BindGPUGraphicsPipeline
+#define SDL_BindGPUIndexBuffer WSDL_BindGPUIndexBuffer
+#define SDL_BindGPUVertexSamplers WSDL_BindGPUVertexSamplers
+#define SDL_BindGPUVertexStorageBuffers WSDL_BindGPUVertexStorageBuffers
+#define SDL_BlitGPUTexture WSDL_BlitGPUTexture
+#define SDL_ClaimWindowForGPUDevice WSDL_ClaimWindowForGPUDevice
+#define SDL_CopyGPUTextureToTexture WSDL_CopyGPUTextureToTexture
+#define SDL_CreateGPUBuffer WSDL_CreateGPUBuffer
+#define SDL_CreateGPUDevice WSDL_CreateGPUDevice
+#define SDL_CreateGPUDeviceWithProperties WSDL_CreateGPUDeviceWithProperties
+#define SDL_CreateGPUGraphicsPipeline WSDL_CreateGPUGraphicsPipeline
+#define SDL_CreateGPUSampler WSDL_CreateGPUSampler
+#define SDL_CreateGPUShader WSDL_CreateGPUShader
+#define SDL_CreateGPUTexture WSDL_CreateGPUTexture
+#define SDL_CreateGPUTransferBuffer WSDL_CreateGPUTransferBuffer
+#define SDL_DownloadFromGPUBuffer WSDL_DownloadFromGPUBuffer
+#define SDL_DownloadFromGPUTexture WSDL_DownloadFromGPUTexture
+#define SDL_DrawGPUIndexedPrimitives WSDL_DrawGPUIndexedPrimitives
+#define SDL_DrawGPUPrimitives WSDL_DrawGPUPrimitives
+#define SDL_EndGPUCopyPass WSDL_EndGPUCopyPass
+#define SDL_EndGPURenderPass WSDL_EndGPURenderPass
+#define SDL_GenerateMipmapsForGPUTexture WSDL_GenerateMipmapsForGPUTexture
+#define SDL_GetGPUDeviceDriver WSDL_GetGPUDeviceDriver
+#define SDL_GetGPUDeviceProperties WSDL_GetGPUDeviceProperties
+#define SDL_GetGPUShaderFormats WSDL_GetGPUShaderFormats
+#define SDL_GetGPUSwapchainTextureFormat WSDL_GetGPUSwapchainTextureFormat
+#define SDL_GPUTextureSupportsFormat WSDL_GPUTextureSupportsFormat
+#define SDL_MapGPUTransferBuffer WSDL_MapGPUTransferBuffer
+#define SDL_PushGPUFragmentUniformData WSDL_PushGPUFragmentUniformData
+#define SDL_PushGPUVertexUniformData WSDL_PushGPUVertexUniformData
+#define SDL_QueryGPUFence WSDL_QueryGPUFence
+#define SDL_ReleaseGPUBuffer WSDL_ReleaseGPUBuffer
+#define SDL_ReleaseGPUFence WSDL_ReleaseGPUFence
+#define SDL_ReleaseGPUGraphicsPipeline WSDL_ReleaseGPUGraphicsPipeline
+#define SDL_ReleaseGPUSampler WSDL_ReleaseGPUSampler
+#define SDL_ReleaseGPUShader WSDL_ReleaseGPUShader
+#define SDL_ReleaseGPUTexture WSDL_ReleaseGPUTexture
+#define SDL_ReleaseGPUTransferBuffer WSDL_ReleaseGPUTransferBuffer
+#define SDL_SetGPUAllowedFramesInFlight WSDL_SetGPUAllowedFramesInFlight
+#define SDL_SetGPUScissor WSDL_SetGPUScissor
+#define SDL_SetGPUStencilReference WSDL_SetGPUStencilReference
+#define SDL_SetGPUSwapchainParameters WSDL_SetGPUSwapchainParameters
+#define SDL_SetGPUViewport WSDL_SetGPUViewport
+#define SDL_SubmitGPUCommandBuffer WSDL_SubmitGPUCommandBuffer
+#define SDL_SubmitGPUCommandBufferAndAcquireFence WSDL_SubmitGPUCommandBufferAndAcquireFence
+#define SDL_UnmapGPUTransferBuffer WSDL_UnmapGPUTransferBuffer
+#define SDL_UploadToGPUBuffer WSDL_UploadToGPUBuffer
+#define SDL_UploadToGPUTexture WSDL_UploadToGPUTexture
+#define SDL_WaitAndAcquireGPUSwapchainTexture WSDL_WaitAndAcquireGPUSwapchainTexture
+#define SDL_WaitForGPUFences WSDL_WaitForGPUFences
+#define SDL_WindowSupportsGPUPresentMode WSDL_WindowSupportsGPUPresentMode
+#endif

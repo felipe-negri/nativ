@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "src/tint/api/common/binding_point.h"
 #include "src/tint/lang/core/ir/module.h"
 #include "src/tint/lang/spirv/reader/reader.h"
 #include "src/tint/lang/wgsl/writer/writer.h"
@@ -21,6 +22,10 @@ extern "C" char *web_spirv_to_wgsl(const uint32_t *words, size_t nwords, char **
 	if (err) *err = 0;
 	std::vector<uint32_t> in(words, words + nwords);
 	tint::spirv::reader::Options ropt;
+	// a combined image sampler becomes a texture (its own binding) and a sampler, which is moved WEB_SAMPLER_OFFSET up
+	// so the next texture's binding stays free (sets 0 and 2: SDL_GPU's vertex and fragment samplers; wgpu_sdl.c)
+	for (uint32_t g : {0u, 2u})
+		for (uint32_t b = 0; b < 32; b++) ropt.sampler_mappings[tint::BindingPoint{g, b}] = tint::BindingPoint{g, b + 32};
 	auto ir = tint::spirv::reader::ReadIR(in, ropt);
 	if (ir != tint::Success) { if (err) *err = dup("spirv: " + ir.Failure().reason); return 0; }
 	tint::wgsl::writer::Options wopt;

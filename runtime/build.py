@@ -192,7 +192,7 @@ def main(argv):
         sdl_cflags = ["-sUSE_SDL=3"]
         PLATFORM = PLATFORM + [os.path.join(WEBDIR, "web.c")]
         sdl_libs = ["-sUSE_SDL=3"] + (ENV.get("RECOMP_WEB_LDFLAGS") or open(os.path.join(WEBDIR, "ldflags-node.txt" if ENV.get("RECOMP_WEB_NODE") else "ldflags.txt")).read()).replace("__WEBDIR__", WEBDIR).split()
-        if WEBGPU: PLATFORM.append(os.path.join(WEBDIR, "wgpu_sdl.c")); sdl_libs += ["--use-port=emdawnwebgpu"] + open(os.path.join(TINT, "link.txt")).read().split()
+        if WEBGPU: PLATFORM.append(os.path.join(WEBDIR, "wgpu_sdl.c")); sdl_libs += ["--use-port=emdawnwebgpu", "--js-library=" + os.path.join(WEBDIR, "wgpu_present.js")] + open(os.path.join(TINT, "link.txt")).read().split()
     elif LT:
         if not os.path.isfile(os.path.join(LT, "bin", "cc")): die(f"no Linux toolchain at {LT}: run runtime/platform/linux/setup-toolchain.sh")
         if VERIFY or PROFILE: die("VERIFY/PROFILE builds: the machine's own compiler (no ATIV_LINUX_TOOLCHAIN)")

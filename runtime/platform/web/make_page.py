@@ -35,6 +35,7 @@ argv = [web_path(a) for a in argv[1:]]
 renv = run["env"]
 renv.pop("RECOMP_RUNNER", None); renv.pop("RECOMP_SHOT", None); renv.pop("RECOMP_SHOT_LAST", None); renv.pop("RECOMP_GFX_COVERAGE", None)
 renv["RECOMP_TOUCH"] = ""
+for k in ("RECOMP_CLOCK", "RECOMP_GFX", "RECOMP_SHADERS", "RECOMP_INPUT"): renv.pop(k, None)   # (the test's fixed clock and renderer: the page picks the renderer, index.html)
 if renv.get("RECOMP_MODULES"): renv["RECOMP_MODULES"] = ",".join(web_path(p) for p in renv["RECOMP_MODULES"].split(","))
 renv.pop("RECOMP_MODULE_BASES", None)
 link(os.path.join(cwd, renv.get("RECOMP_FS", "fs"), "app0"), os.path.join("fs", "app0"))

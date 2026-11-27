@@ -6847,6 +6847,9 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 				else window_frame_vectors(0, 0, 0, 0, 0);
 			}
 			window_present_gpu(e->color, TSX(e, width), TSY(e, height), e->kind == TK_U8S); gfx_soft_skip_window = 1;
+#ifdef RECOMP_WEBGPU
+		} else if (!window_active() && !gfx_soft_shot_due() && format == 0 && WSDL_web_present(e->color, TSX(e, width), TSY(e, height))) { gfx_soft_skip_window = 1;   /* the web build: the frame goes to the page from the GPU, no read-back (runtime/platform/web/wgpu_sdl.c) */
+#endif
 		} else if (!window_active() && !gfx_soft_shot_due() && format == 0 && present_nosync()) { /* RECOMP_GPU_PRESENT_NOSYNC=1, headless: the frame stays on the GPU, as it does with a window (see present_nosync); window_present below is a no-op without a window */ }
 		else { sync_why = "(present)"; target_sync_for_cpu(e); }   /* guest memory must hold what the GPU rendered before anything reads it below */
 	}

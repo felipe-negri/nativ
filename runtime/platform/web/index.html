@@ -13,7 +13,8 @@
 <script>
 // the program (game_web.js) draws each finished frame through Module.webShow (window.c web_present) and reads the page's
 // input through web_touch / web_pad; Module.webRun is run.json, its argv and environment (pre.js)
-const status = document.getElementById('status'), canvas = document.getElementById('screen'), ctx = canvas.getContext('2d');
+const status = document.getElementById('status'), canvas = document.getElementById('screen');
+let ctx = null;
 let frames = 0, last = performance.now(), fps = '';
 const log = [];
 function say(t) { log.push(t); if (log.length > 6) log.shift(); status.textContent = (fps ? fps + '\n' : '') + log.join('\n'); }
@@ -21,15 +22,25 @@ var Module = {
   print: t => { console.log(t); },
   printErr: t => { console.log(t); if (/^web:|frame \d|error|abort/i.test(t)) say(t); },
   webShow(ptr, w, h) {
+    ctx = ctx || canvas.getContext('2d');
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     const img = new ImageData(w, h); img.data.set(Module.HEAPU8.subarray(ptr, ptr + 4 * w * h));
     for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;   // (the Vita's alpha isn't the screen's)
     ctx.putImageData(img, 0, 0);
     Module._web_frame_done();
-    frames++; const now = performance.now();
-    if (now - last > 2000) { fps = (frames * 1000 / (now - last)).toFixed(2) + ' fps'; frames = 0; last = now; say(''); log.pop(); }
+    counted();
+  },
+  webFrame(bmp) {   // a frame from the GPU thread (wgpu_present.js), as an ImageBitmap (drawn on the same 2D canvas as the software frames)
+    ctx = ctx || canvas.getContext('2d');
+    if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
+    ctx.drawImage(bmp, 0, 0); bmp.close();
+    counted();
   },
 };
+function counted() {
+    frames++; const now = performance.now();
+    if (now - last > 2000) { fps = (frames * 1000 / (now - last)).toFixed(2) + ' fps'; frames = 0; last = now; say(''); log.pop(); }
+}
 // the front touch panel from the mouse or a finger: 0-1919 x 0-1087 over the picture
 function touch(e, down) {
   const r = canvas.getBoundingClientRect(), s = Math.min(r.width / canvas.width, r.height / canvas.height);
@@ -49,6 +60,11 @@ function pad() { if (Module._web_pad) Module._web_pad(buttons, 128, 128, 128, 12
 addEventListener('keydown', e => { if (keys[e.code]) { buttons |= keys[e.code]; pad(); e.preventDefault(); } });
 addEventListener('keyup', e => { if (keys[e.code]) { buttons &= ~keys[e.code]; pad(); e.preventDefault(); } });
 fetch('run.json').then(r => r.json()).then(run => {
+  // the renderer: WebGPU where the browser has it (the GPU backend, runtime/platform/web/wgpu_sdl.c), else the software one
+  // with the real shaders; ?soft forces the software one
+  const soft = !navigator.gpu || new URLSearchParams(location.search).has('soft');
+  run.env.RECOMP_GFX ??= soft ? 'soft' : 'gpu'; run.env.RECOMP_SHADERS ??= soft ? 'interp' : '';
+  say(soft ? 'software renderer' : 'WebGPU renderer');
   Module.webRun = run; Module.arguments = run.argv;
   if (!crossOriginIsolated) say('not cross-origin isolated: threads need COOP/COEP');
   const s = document.createElement('script'); s.src = 'game_web.js'; document.body.appendChild(s);

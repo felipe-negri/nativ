@@ -6,6 +6,8 @@
 #define WSDL_SKIP   /* (Dear ImGui's SDL_GPU backend and the overlay: the overlay is off on the web, they keep SDL's) */
 #endif
 #ifndef WSDL_SKIP
+#include <stdint.h>
+int WSDL_web_present(void *tex, uint32_t w, uint32_t h);   /* the frame to the page from the GPU (1), or not (0: the read-back path) */
 #define SDL_AcquireGPUCommandBuffer WSDL_AcquireGPUCommandBuffer
 #define SDL_BeginGPUCopyPass WSDL_BeginGPUCopyPass
 #define SDL_BeginGPURenderPass WSDL_BeginGPURenderPass

@@ -56,7 +56,7 @@ struct SDL_GPUGraphicsPipeline {
 	WGPURenderPipeline p; WGPUBindGroupLayout bgl[4]; WGPUBindGroup ubg[2];   /* ubg: groups 1 and 3, the uniform ring */
 	BindInfo res[2][SAMPLER_OFFSET * 2]; uint32_t nubuf[2];
 };
-struct SDL_GPUFence { _Atomic int done; _Atomic int pending; };
+struct SDL_GPUFence { _Atomic int done; _Atomic int pending; _Atomic int owners; };   /* owners: the caller and the GPU side; the last to let go frees it */
 typedef struct { WGPUBuffer buf; uint8_t *dst; uint32_t rows, row_bytes, pitch, depth, dst_pitch, dst_rows_per_layer; } Readback;
 struct SDL_GPUCommandBuffer {
 	WGPUCommandEncoder enc; WGPURenderPassEncoder rp;
@@ -65,6 +65,7 @@ struct SDL_GPUCommandBuffer {
 	uint8_t ubo[2][UBO_SLOTS][UBO_BIND]; uint32_t ubo_len[2][UBO_SLOTS], ubo_off[2][UBO_SLOTS]; int ubo_dirty[2], res_dirty[2];
 	Readback *rb; int nrb, cap_rb;
 	WGPUBuffer *drop; int ndrop, cap_drop;   /* staging buffers to release once submitted */
+	struct Cmd_ *cmd; int ncmd, cap_cmd;     /* the recording (Cmd) */
 	uint32_t rt_w, rt_h;
 };
 
@@ -76,6 +77,21 @@ static struct {
 	struct { WGPUTextureFormat f; WGPURenderPipeline p; } blit_p[16]; int nblit;
 } g;
 
+/* RECOMP_WGPU_STATS=1: a line every 2 s of where the time went (replay on the GPU thread, waits for fences, uploads) */
+static struct { _Atomic uint64_t replay_us, wait_us, proxy_us, proxies, up_bytes, cmds, submits, uploads, readbacks, rb_bytes, binds; uint64_t t0; int on; } st;
+static void stats_tick(void) {
+	if (!st.on) return;
+	const uint64_t now = (uint64_t)(emscripten_get_now() * 1000.0);
+	if (!st.t0) { st.t0 = now; return; }
+	if (now - st.t0 < 2000000) return;
+	fprintf(stderr, "wgpu stats /2s: %llu calls to the GPU thread %.0f ms, %llu submits, %llu cmds, replay %.0f ms, fence waits %.0f ms, %llu uploads (%.1f MB), %llu read-backs (%.1f MB), %llu bind groups\n",
+		(unsigned long long)st.proxies, st.proxy_us / 1000.0, (unsigned long long)st.submits, (unsigned long long)st.cmds, st.replay_us / 1000.0, st.wait_us / 1000.0, (unsigned long long)st.uploads, st.up_bytes / 1048576.0,
+		(unsigned long long)st.readbacks, st.rb_bytes / 1048576.0, (unsigned long long)st.binds);
+	st.t0 = now; st.proxies = st.proxy_us = st.replay_us = st.wait_us = st.up_bytes = st.cmds = st.submits = st.uploads = st.readbacks = st.rb_bytes = st.binds = 0;
+}
+static uint64_t now_us(void) { return (uint64_t)(emscripten_get_now() * 1000.0); }
+static uint64_t st_binds;   /* (GPU thread: bind groups made this replay) */
+
 /* ---- the GPU thread */
 /* (an asynchronous proxy and our own wait: emscripten_proxy_sync reported some calls as cancelled from this thread, which
  * returns to its event loop between them) */
@@ -83,9 +99,10 @@ typedef struct { void (*fn)(void *); void *arg; _Atomic int done; } Call;
 static void run_call(void *a) { Call *c = a; c->fn(c->arg); atomic_store(&c->done, 1); emscripten_futex_wake((void *)&c->done, 1); }
 static void on_gpu(void (*fn)(void *), void *arg) {
 	if (pthread_equal(pthread_self(), g.thr)) { fn(arg); return; }
-	Call c = { fn, arg, 0 };
+	Call c = { fn, arg, 0 }; const uint64_t t0 = now_us();
 	if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), g.thr, run_call, &c)) { fprintf(stderr, "wgpu: a call to the GPU thread was refused\n"); return; }
 	while (!atomic_load(&c.done)) emscripten_futex_wait((void *)&c.done, 0, 100.0);
+	st.proxies++; st.proxy_us += now_us() - t0;
 }
 static void *gpu_main(void *x) { (void)x; emscripten_runtime_keepalive_push(); emscripten_unwind_to_js_event_loop(); return 0; }   /* (kept alive: it lives in its event loop, taking calls) */
 
@@ -141,6 +158,7 @@ SDL_GPUDevice *WSDL_CreateGPUDeviceWithProperties(SDL_PropertiesID p) {
 	fprintf(stderr, "wgpu: device answer: %p\n", (void *)g.dev);
 	if (!g.dev) { fprintf(stderr, "wgpu: no WebGPU device: rendering on the software path\n"); return 0; }
 	on_gpu(make_ring, 0);
+	st.on = getenv("RECOMP_WGPU_STATS") != 0;
 	fprintf(stderr, "wgpu: WebGPU device (%d optional features)\n", g.nfeats);
 	return &the_device;
 }
@@ -499,18 +517,23 @@ static void pipe_release(void *a) {
 }
 void WSDL_ReleaseGPUGraphicsPipeline(SDL_GPUDevice *d, SDL_GPUGraphicsPipeline *p) { (void)d; if (!p) return; on_gpu(pipe_release, p); free(p); }
 
-/* ---- command buffers */
-static void cb_begin(void *a) { SDL_GPUCommandBuffer *c = a; c->enc = wgpuDeviceCreateCommandEncoder(g.dev, 0); }
-SDL_GPUCommandBuffer *WSDL_AcquireGPUCommandBuffer(SDL_GPUDevice *d) {
-	(void)d; SDL_GPUCommandBuffer *c = calloc(1, sizeof *c); on_gpu(cb_begin, c); return c;
+/* ---- command buffers: each call is recorded where it's made (its arguments copied), and the whole buffer is replayed on the
+ * GPU thread at the submit: one trip there per command buffer, not one per call */
+typedef struct Cmd_ { void (*fn)(void *); void *p; } Cmd;
+static void *rec(SDL_GPUCommandBuffer *c, void (*fn)(void *), size_t size) {   /* a command's arguments, to fill in (calloc'd; the replay frees them) */
+	if (c->ncmd == c->cap_cmd) { c->cap_cmd = c->cap_cmd ? 2 * c->cap_cmd : 256; c->cmd = realloc(c->cmd, sizeof *c->cmd * (size_t)c->cap_cmd); }
+	void *p = calloc(1, size); c->cmd[c->ncmd].fn = fn; c->cmd[c->ncmd++].p = p;
+	return p;
 }
+SDL_GPUCommandBuffer *WSDL_AcquireGPUCommandBuffer(SDL_GPUDevice *d) { (void)d; return calloc(1, sizeof(SDL_GPUCommandBuffer)); }
 static void drop_later(SDL_GPUCommandBuffer *c, WGPUBuffer b) {
 	if (c->ndrop == c->cap_drop) { c->cap_drop = c->cap_drop ? 2 * c->cap_drop : 16; c->drop = realloc(c->drop, sizeof *c->drop * (size_t)c->cap_drop); }
 	c->drop[c->ndrop++] = b;
 }
 typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUFence *f; } SubArgs;
+static void fence_unref(SDL_GPUFence *f) { if (atomic_fetch_sub(&f->owners, 1) == 1) free(f); }
 static void fence_step(SDL_GPUFence *f) {   /* one of the fence's waits done: the work, or a read-back */
-	if (atomic_fetch_sub(&f->pending, 1) == 1) { atomic_store(&f->done, 1); emscripten_futex_wake((void *)&f->done, INT32_MAX); }
+	if (atomic_fetch_sub(&f->pending, 1) == 1) { atomic_store(&f->done, 1); emscripten_futex_wake((void *)&f->done, INT32_MAX); fence_unref(f); }
 }
 typedef struct { Readback r; SDL_GPUFence *f; } MapJob;
 static void on_mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *a, void *b) {
@@ -526,8 +549,13 @@ static void on_mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *a, void *b) 
 	free(j);
 }
 static void on_done(WGPUQueueWorkDoneStatus s, WGPUStringView m, void *a, void *b) { (void)s; (void)m; (void)b; fence_step(a); }
-static void cb_submit(void *a) {
+static void cb_submit(void *a) {   /* (GPU thread) the recording replayed into an encoder, submitted */
 	SubArgs *x = a; SDL_GPUCommandBuffer *c = x->c;
+	const uint64_t t0 = now_us();
+	c->enc = wgpuDeviceCreateCommandEncoder(g.dev, 0);
+	for (int i = 0; i < c->ncmd; i++) { c->cmd[i].fn(c->cmd[i].p); free(c->cmd[i].p); }
+	st.cmds += (uint64_t)c->ncmd; st.submits++; st.readbacks += (uint64_t)c->nrb;
+	for (int i = 0; i < c->nrb; i++) st.rb_bytes += (uint64_t)c->rb[i].pitch * c->rb[i].rows * c->rb[i].depth;
 	if (c->rp) { wgpuRenderPassEncoderEnd(c->rp); wgpuRenderPassEncoderRelease(c->rp); c->rp = 0; }
 	WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(c->enc, 0);
 	wgpuQueueSubmit(g.queue, 1, &cmd);
@@ -540,128 +568,141 @@ static void cb_submit(void *a) {
 	}
 	if (x->f) wgpuQueueOnSubmittedWorkDone(g.queue, (WGPUQueueWorkDoneCallbackInfo){ .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_done, .userdata1 = x->f });
 	for (int i = 0; i < c->ndrop; i++) { wgpuBufferDestroy(c->drop[i]); wgpuBufferRelease(c->drop[i]); }
+	st.replay_us += now_us() - t0; st.binds += st_binds; st_binds = 0;
+	stats_tick();
 }
-static void cb_free(SDL_GPUCommandBuffer *c) { free(c->rb); free(c->drop); free(c); }
+static void cb_free(SDL_GPUCommandBuffer *c) { free(c->rb); free(c->drop); free(c->cmd); free(c); }
 bool WSDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer *c) {
 	/* a submit without a fence still copies its read-backs out (nothing waits on them: the runtime always takes a fence for those) */
 	SubArgs x = { c, 0 }; on_gpu(cb_submit, &x); cb_free(c); return true;
 }
 SDL_GPUFence *WSDL_SubmitGPUCommandBufferAndAcquireFence(SDL_GPUCommandBuffer *c) {
-	SDL_GPUFence *f = calloc(1, sizeof *f); SubArgs x = { c, f }; on_gpu(cb_submit, &x); cb_free(c); return f;
+	SDL_GPUFence *f = calloc(1, sizeof *f); atomic_store(&f->owners, 2); SubArgs x = { c, f }; on_gpu(cb_submit, &x); cb_free(c); return f;
 }
 bool WSDL_QueryGPUFence(SDL_GPUDevice *d, SDL_GPUFence *f) { (void)d; return atomic_load(&f->done) != 0; }
 bool WSDL_WaitForGPUFences(SDL_GPUDevice *d, bool all, SDL_GPUFence *const *f, Uint32 n) {
 	(void)d;
+	const uint64_t t0 = now_us();
 	for (;;) {
 		Uint32 done = 0;
 		for (Uint32 i = 0; i < n; i++) done += atomic_load(&f[i]->done) != 0;
-		if (all ? done == n : done > 0) return true;
+		if (all ? done == n : done > 0) { st.wait_us += now_us() - t0; return true; }
 		for (Uint32 i = 0; i < n; i++) if (!atomic_load(&f[i]->done)) { emscripten_futex_wait((void *)&f[i]->done, 0, 50.0); break; }
 	}
 }
 void WSDL_ReleaseGPUFence(SDL_GPUDevice *d, SDL_GPUFence *f) {
-	(void)d; if (!f) return;
-	while (!atomic_load(&f->done) && atomic_load(&f->pending)) emscripten_futex_wait((void *)&f->done, 0, 50.0);   /* (its callbacks still point at it) */
-	free(f);
+	(void)d; if (f) fence_unref(f);   /* (no wait: SDL lets a fence go before its work is done; the GPU side frees it then) */
 }
 
-/* ---- copy passes: uploads through mapped-at-creation staging buffers, so they keep their place in the command order */
+/* ---- copy passes: uploads through mapped-at-creation staging buffers, so they keep their place in the command order; the
+ * source bytes are copied when the upload is recorded (the transfer buffer may be written again before the submit) */
 SDL_GPUCopyPass *WSDL_BeginGPUCopyPass(SDL_GPUCommandBuffer *c) { return (SDL_GPUCopyPass *)c; }
 void WSDL_EndGPUCopyPass(SDL_GPUCopyPass *p) { (void)p; }
 static WGPUBuffer staging(const void *data, uint32_t size, uint32_t row_bytes, uint32_t rows, uint32_t pitch, uint32_t src_pitch) {   /* (GPU thread) */
 	WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = ((uint64_t)size + 3u) & ~3ull; bd.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_MapWrite; bd.mappedAtCreation = 1;
 	WGPUBuffer b = wgpuDeviceCreateBuffer(g.dev, &bd);
+	st.uploads++; st.up_bytes += bd.size;
 	uint8_t *m = wgpuBufferGetMappedRange(b, 0, (size_t)bd.size);
 	if (m) { if (pitch == src_pitch) memcpy(m, data, size); else for (uint32_t y = 0; y < rows; y++) memcpy(m + (size_t)y * pitch, (const uint8_t *)data + (size_t)y * src_pitch, row_bytes); }
 	wgpuBufferUnmap(b);
 	return b;
 }
-typedef struct { SDL_GPUCommandBuffer *c; const SDL_GPUTextureTransferInfo *src; const SDL_GPUTextureRegion *dst; const SDL_GPUTransferBufferLocation *bsrc; const SDL_GPUBufferRegion *bdst; } UpArgs;
+typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUTextureRegion dst; uint32_t src_pitch, src_rows; uint8_t *data; SDL_GPUBufferRegion bdst; } UpArgs;
 static void up_tex(void *a) {
-	UpArgs *x = a; SDL_GPUTexture *t = x->dst->texture;
-	const int bc = is_bc(t->wfmt); const uint32_t bw = bc ? (x->dst->w + 3) / 4 : x->dst->w, bh = bc ? (x->dst->h + 3) / 4 : x->dst->h;
-	const uint32_t ppr = x->src->pixels_per_row ? x->src->pixels_per_row : x->dst->w, rpl = x->src->rows_per_layer ? x->src->rows_per_layer : x->dst->h;
-	const uint32_t tb = texel_bytes(t->wfmt), row_bytes = bw * tb, src_pitch = (bc ? (ppr + 3) / 4 : ppr) * tb, src_rows = bc ? (rpl + 3) / 4 : rpl;
-	const uint32_t pitch = (row_bytes + 255u) & ~255u, d = x->dst->d ? x->dst->d : 1;
+	UpArgs *x = a; SDL_GPUTexture *t = x->dst.texture;
+	const int bc = is_bc(t->wfmt); const uint32_t bw = bc ? (x->dst.w + 3) / 4 : x->dst.w, bh = bc ? (x->dst.h + 3) / 4 : x->dst.h;
+	const uint32_t row_bytes = bw * texel_bytes(t->wfmt), pitch = (row_bytes + 255u) & ~255u, d = x->dst.d ? x->dst.d : 1;
 	for (uint32_t z = 0; z < d; z++) {
-		WGPUBuffer s = staging(x->src->transfer_buffer->mem + x->src->offset + (size_t)z * src_rows * src_pitch, pitch * bh, row_bytes, bh, pitch, src_pitch);
+		WGPUBuffer s = staging(x->data + (size_t)z * x->src_rows * x->src_pitch, pitch * bh, row_bytes, bh, pitch, x->src_pitch);
 		WGPUTexelCopyBufferInfo bi = WGPU_TEXEL_COPY_BUFFER_INFO_INIT; bi.buffer = s; bi.layout.bytesPerRow = pitch; bi.layout.rowsPerImage = bh;
-		WGPUTexelCopyTextureInfo ti = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; ti.texture = t->tex; ti.mipLevel = x->dst->mip_level;
-		ti.origin = (WGPUOrigin3D){ x->dst->x, x->dst->y, t->type == SDL_GPU_TEXTURETYPE_3D ? x->dst->z + z : x->dst->layer + z };
+		WGPUTexelCopyTextureInfo ti = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; ti.texture = t->tex; ti.mipLevel = x->dst.mip_level;
+		ti.origin = (WGPUOrigin3D){ x->dst.x, x->dst.y, t->type == SDL_GPU_TEXTURETYPE_3D ? x->dst.z + z : x->dst.layer + z };
 		if (has_stencil(t->wfmt)) ti.aspect = WGPUTextureAspect_DepthOnly;
-		WGPUExtent3D ext = { bc ? (x->dst->w + 3) & ~3u : x->dst->w, bc ? (x->dst->h + 3) & ~3u : x->dst->h, 1 };
+		WGPUExtent3D ext = { bc ? (x->dst.w + 3) & ~3u : x->dst.w, bc ? (x->dst.h + 3) & ~3u : x->dst.h, 1 };
 		wgpuCommandEncoderCopyBufferToTexture(x->c->enc, &bi, &ti, &ext);
 		drop_later(x->c, s);
 	}
+	free(x->data);
 }
 void WSDL_UploadToGPUTexture(SDL_GPUCopyPass *p, const SDL_GPUTextureTransferInfo *src, const SDL_GPUTextureRegion *dst, bool cycle) {
-	(void)cycle; UpArgs x = { (SDL_GPUCommandBuffer *)p, src, dst, 0, 0 }; on_gpu(up_tex, &x);
+	(void)cycle; SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; SDL_GPUTexture *t = dst->texture;
+	const int bc = is_bc(t->wfmt);
+	const uint32_t ppr = src->pixels_per_row ? src->pixels_per_row : dst->w, rpl = src->rows_per_layer ? src->rows_per_layer : dst->h;
+	const uint32_t tb = texel_bytes(t->wfmt), bh = bc ? (dst->h + 3) / 4 : dst->h, d = dst->d ? dst->d : 1;
+	UpArgs *x = rec(c, up_tex, sizeof *x);
+	x->c = c; x->dst = *dst; x->src_pitch = (bc ? (ppr + 3) / 4 : ppr) * tb; x->src_rows = bc ? (rpl + 3) / 4 : rpl;
+	const size_t n = (size_t)(d - 1) * x->src_rows * x->src_pitch + (size_t)(bh - 1) * x->src_pitch + (size_t)(bc ? (dst->w + 3) / 4 : dst->w) * tb;
+	x->data = malloc(n); memcpy(x->data, src->transfer_buffer->mem + src->offset, n);
 }
 static void up_buf(void *a) {
 	UpArgs *x = a;
-	const uint32_t size = (x->bdst->size + 3u) & ~3u;
-	WGPUBuffer s = staging(x->bsrc->transfer_buffer->mem + x->bsrc->offset, x->bdst->size, 0, 0, 0, 0);
-	wgpuCommandEncoderCopyBufferToBuffer(x->c->enc, s, 0, x->bdst->buffer->buf, x->bdst->offset, size);
+	const uint32_t size = (x->bdst.size + 3u) & ~3u;
+	WGPUBuffer s = staging(x->data, x->bdst.size, 0, 0, 0, 0);
+	wgpuCommandEncoderCopyBufferToBuffer(x->c->enc, s, 0, x->bdst.buffer->buf, x->bdst.offset, size);
 	drop_later(x->c, s);
+	free(x->data);
 }
 void WSDL_UploadToGPUBuffer(SDL_GPUCopyPass *p, const SDL_GPUTransferBufferLocation *src, const SDL_GPUBufferRegion *dst, bool cycle) {
-	(void)cycle; UpArgs x = { (SDL_GPUCommandBuffer *)p, 0, 0, src, dst }; on_gpu(up_buf, &x);
+	(void)cycle; SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p;
+	UpArgs *x = rec(c, up_buf, sizeof *x); x->c = c; x->bdst = *dst;
+	x->data = malloc(dst->size + 4u); memcpy(x->data, src->transfer_buffer->mem + src->offset, dst->size);
 }
 static void add_rb(SDL_GPUCommandBuffer *c, Readback r) {
 	if (c->nrb == c->cap_rb) { c->cap_rb = c->cap_rb ? 2 * c->cap_rb : 8; c->rb = realloc(c->rb, sizeof *c->rb * (size_t)c->cap_rb); }
 	c->rb[c->nrb++] = r;
 }
-typedef struct { SDL_GPUCommandBuffer *c; const SDL_GPUTextureRegion *src; const SDL_GPUTextureTransferInfo *dst; const SDL_GPUBufferRegion *bsrc; const SDL_GPUTransferBufferLocation *bdst; } DownArgs;
+typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUTextureRegion src; SDL_GPUTextureTransferInfo dst; SDL_GPUBufferRegion bsrc; SDL_GPUTransferBufferLocation bdst; } DownArgs;
 static void down_tex(void *a) {
-	DownArgs *x = a; SDL_GPUTexture *t = x->src->texture;
+	DownArgs *x = a; SDL_GPUTexture *t = x->src.texture;
 	if (t->wfmt == WGPUTextureFormat_Depth24Plus || t->wfmt == WGPUTextureFormat_Depth24PlusStencil8) { static int n; if (n++ < 5) fprintf(stderr, "wgpu: depth24 can't be read back\n"); return; }
-	const uint32_t tb = texel_bytes(t->wfmt), row_bytes = x->src->w * tb, pitch = (row_bytes + 255u) & ~255u, d = x->src->d ? x->src->d : 1;
-	const uint32_t ppr = x->dst->pixels_per_row ? x->dst->pixels_per_row : x->src->w, rpl = x->dst->rows_per_layer ? x->dst->rows_per_layer : x->src->h;
-	WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = (uint64_t)pitch * x->src->h * d; bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+	const uint32_t tb = texel_bytes(t->wfmt), row_bytes = x->src.w * tb, pitch = (row_bytes + 255u) & ~255u, d = x->src.d ? x->src.d : 1;
+	const uint32_t ppr = x->dst.pixels_per_row ? x->dst.pixels_per_row : x->src.w, rpl = x->dst.rows_per_layer ? x->dst.rows_per_layer : x->src.h;
+	WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = (uint64_t)pitch * x->src.h * d; bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
 	WGPUBuffer b = wgpuDeviceCreateBuffer(g.dev, &bd);
-	WGPUTexelCopyTextureInfo ti = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; ti.texture = t->tex; ti.mipLevel = x->src->mip_level;
-	ti.origin = (WGPUOrigin3D){ x->src->x, x->src->y, t->type == SDL_GPU_TEXTURETYPE_3D ? x->src->z : x->src->layer };
+	WGPUTexelCopyTextureInfo ti = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; ti.texture = t->tex; ti.mipLevel = x->src.mip_level;
+	ti.origin = (WGPUOrigin3D){ x->src.x, x->src.y, t->type == SDL_GPU_TEXTURETYPE_3D ? x->src.z : x->src.layer };
 	if (has_stencil(t->wfmt)) ti.aspect = WGPUTextureAspect_DepthOnly;
-	WGPUTexelCopyBufferInfo bi = WGPU_TEXEL_COPY_BUFFER_INFO_INIT; bi.buffer = b; bi.layout.bytesPerRow = pitch; bi.layout.rowsPerImage = x->src->h;
-	WGPUExtent3D ext = { x->src->w, x->src->h, d };
+	WGPUTexelCopyBufferInfo bi = WGPU_TEXEL_COPY_BUFFER_INFO_INIT; bi.buffer = b; bi.layout.bytesPerRow = pitch; bi.layout.rowsPerImage = x->src.h;
+	WGPUExtent3D ext = { x->src.w, x->src.h, d };
 	wgpuCommandEncoderCopyTextureToBuffer(x->c->enc, &ti, &bi, &ext);
-	add_rb(x->c, (Readback){ b, x->dst->transfer_buffer->mem + x->dst->offset, x->src->h, row_bytes, pitch, d, ppr * tb, rpl });
+	add_rb(x->c, (Readback){ b, x->dst.transfer_buffer->mem + x->dst.offset, x->src.h, row_bytes, pitch, d, ppr * tb, rpl });
 }
 void WSDL_DownloadFromGPUTexture(SDL_GPUCopyPass *p, const SDL_GPUTextureRegion *src, const SDL_GPUTextureTransferInfo *dst) {
-	DownArgs x = { (SDL_GPUCommandBuffer *)p, src, dst, 0, 0 }; on_gpu(down_tex, &x);
+	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; DownArgs *x = rec(c, down_tex, sizeof *x); x->c = c; x->src = *src; x->dst = *dst;
 }
 static void down_buf(void *a) {
-	DownArgs *x = a; const uint32_t size = (x->bsrc->size + 3u) & ~3u;
+	DownArgs *x = a; const uint32_t size = (x->bsrc.size + 3u) & ~3u;
 	WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = size; bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
 	WGPUBuffer b = wgpuDeviceCreateBuffer(g.dev, &bd);
-	wgpuCommandEncoderCopyBufferToBuffer(x->c->enc, x->bsrc->buffer->buf, x->bsrc->offset, b, 0, size);
-	add_rb(x->c, (Readback){ b, x->bdst->transfer_buffer->mem + x->bdst->offset, 1, x->bsrc->size, size, 1, size, 1 });
+	wgpuCommandEncoderCopyBufferToBuffer(x->c->enc, x->bsrc.buffer->buf, x->bsrc.offset, b, 0, size);
+	add_rb(x->c, (Readback){ b, x->bdst.transfer_buffer->mem + x->bdst.offset, 1, x->bsrc.size, size, 1, size, 1 });
 }
 void WSDL_DownloadFromGPUBuffer(SDL_GPUCopyPass *p, const SDL_GPUBufferRegion *src, const SDL_GPUTransferBufferLocation *dst) {
-	DownArgs x = { (SDL_GPUCommandBuffer *)p, 0, 0, src, dst }; on_gpu(down_buf, &x);
+	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; DownArgs *x = rec(c, down_buf, sizeof *x); x->c = c; x->bsrc = *src; x->bdst = *dst;
 }
-typedef struct { SDL_GPUCommandBuffer *c; const SDL_GPUTextureLocation *s, *d; Uint32 w, h, dd; } CopyArgs;
+typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUTextureLocation s, d; Uint32 w, h, dd; } CopyArgs;
 static void copy_tex(void *a) {
 	CopyArgs *x = a;
 	WGPUTexelCopyTextureInfo s = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT, d = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-	s.texture = x->s->texture->tex; s.mipLevel = x->s->mip_level; s.origin = (WGPUOrigin3D){ x->s->x, x->s->y, x->s->texture->type == SDL_GPU_TEXTURETYPE_3D ? x->s->z : x->s->layer };
-	d.texture = x->d->texture->tex; d.mipLevel = x->d->mip_level; d.origin = (WGPUOrigin3D){ x->d->x, x->d->y, x->d->texture->type == SDL_GPU_TEXTURETYPE_3D ? x->d->z : x->d->layer };
+	s.texture = x->s.texture->tex; s.mipLevel = x->s.mip_level; s.origin = (WGPUOrigin3D){ x->s.x, x->s.y, x->s.texture->type == SDL_GPU_TEXTURETYPE_3D ? x->s.z : x->s.layer };
+	d.texture = x->d.texture->tex; d.mipLevel = x->d.mip_level; d.origin = (WGPUOrigin3D){ x->d.x, x->d.y, x->d.texture->type == SDL_GPU_TEXTURETYPE_3D ? x->d.z : x->d.layer };
 	WGPUExtent3D ext = { x->w, x->h, x->dd ? x->dd : 1 };
 	wgpuCommandEncoderCopyTextureToTexture(x->c->enc, &s, &d, &ext);
 }
 void WSDL_CopyGPUTextureToTexture(SDL_GPUCopyPass *p, const SDL_GPUTextureLocation *s, const SDL_GPUTextureLocation *d, Uint32 w, Uint32 h, Uint32 dd, bool cycle) {
-	(void)cycle; CopyArgs x = { (SDL_GPUCommandBuffer *)p, s, d, w, h, dd }; on_gpu(copy_tex, &x);
+	(void)cycle; SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; CopyArgs *x = rec(c, copy_tex, sizeof *x); x->c = c; x->s = *s; x->d = *d; x->w = w; x->h = h; x->dd = dd;
 }
 
 /* ---- render passes */
 static WGPULoadOp lop(SDL_GPULoadOp o) { return o == SDL_GPU_LOADOP_CLEAR ? WGPULoadOp_Clear : WGPULoadOp_Load; }   /* (DONT_CARE keeps it: cheaper to be right) */
 static WGPUStoreOp stop_(SDL_GPUStoreOp o) { return o == SDL_GPU_STOREOP_DONT_CARE ? WGPUStoreOp_Discard : WGPUStoreOp_Store; }
-typedef struct { SDL_GPUCommandBuffer *c; const SDL_GPUColorTargetInfo *ct; Uint32 n; const SDL_GPUDepthStencilTargetInfo *ds; } PassArgs;
+typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUColorTargetInfo ct[8]; Uint32 n; int has_ds; SDL_GPUDepthStencilTargetInfo ds; } PassArgs;
 static void pass_begin(void *a) {
 	PassArgs *x = a; SDL_GPUCommandBuffer *c = x->c;
+	if (c->rp) { wgpuRenderPassEncoderEnd(c->rp); wgpuRenderPassEncoderRelease(c->rp); c->rp = 0; }
 	WGPURenderPassColorAttachment ca[8]; WGPURenderPassDepthStencilAttachment da = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
 	c->rt_w = c->rt_h = 0;
-	for (Uint32 i = 0; i < x->n && i < 8; i++) {
+	for (Uint32 i = 0; i < x->n; i++) {
 		const SDL_GPUColorTargetInfo *t = &x->ct[i];
 		ca[i] = (WGPURenderPassColorAttachment)WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
 		ca[i].view = render_view(t->texture, t->mip_level, t->layer_or_depth_plane);
@@ -669,12 +710,12 @@ static void pass_begin(void *a) {
 		ca[i].clearValue = (WGPUColor){ t->clear_color.r, t->clear_color.g, t->clear_color.b, t->clear_color.a };
 		if (!c->rt_w) { c->rt_w = t->texture->w >> t->mip_level; c->rt_h = t->texture->h >> t->mip_level; }
 	}
-	WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT; rp.colorAttachmentCount = x->n < 8 ? x->n : 8; rp.colorAttachments = ca;
-	if (x->ds && x->ds->texture) {
-		SDL_GPUTexture *t = x->ds->texture;
-		da.view = render_view(t, x->ds->mip_level, x->ds->layer);
-		da.depthLoadOp = lop(x->ds->load_op); da.depthStoreOp = stop_(x->ds->store_op); da.depthClearValue = x->ds->clear_depth;
-		if (has_stencil(t->wfmt)) { da.stencilLoadOp = lop(x->ds->stencil_load_op); da.stencilStoreOp = stop_(x->ds->stencil_store_op); da.stencilClearValue = x->ds->clear_stencil; }
+	WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT; rp.colorAttachmentCount = x->n; rp.colorAttachments = ca;
+	if (x->has_ds) {
+		SDL_GPUTexture *t = x->ds.texture;
+		da.view = render_view(t, x->ds.mip_level, x->ds.layer);
+		da.depthLoadOp = lop(x->ds.load_op); da.depthStoreOp = stop_(x->ds.store_op); da.depthClearValue = x->ds.clear_depth;
+		if (has_stencil(t->wfmt)) { da.stencilLoadOp = lop(x->ds.stencil_load_op); da.stencilStoreOp = stop_(x->ds.stencil_store_op); da.stencilClearValue = x->ds.clear_stencil; }
 		rp.depthStencilAttachment = &da;
 		if (!c->rt_w) { c->rt_w = t->w; c->rt_h = t->h; }
 	}
@@ -682,15 +723,20 @@ static void pass_begin(void *a) {
 	c->pipe = 0; memset(c->smp, 0, sizeof c->smp); memset(c->sbuf, 0, sizeof c->sbuf); c->res_dirty[0] = c->res_dirty[1] = 1; c->ubo_dirty[0] = c->ubo_dirty[1] = 1;
 }
 SDL_GPURenderPass *WSDL_BeginGPURenderPass(SDL_GPUCommandBuffer *c, const SDL_GPUColorTargetInfo *ct, Uint32 n, const SDL_GPUDepthStencilTargetInfo *ds) {
-	PassArgs x = { c, ct, n, ds }; on_gpu(pass_begin, &x); return (SDL_GPURenderPass *)c;
+	PassArgs *x = rec(c, pass_begin, sizeof *x); x->c = c; x->n = n < 8 ? n : 8;
+	for (Uint32 i = 0; i < x->n; i++) x->ct[i] = ct[i];
+	if (ds && ds->texture) { x->has_ds = 1; x->ds = *ds; }
+	return (SDL_GPURenderPass *)c;
 }
-static void pass_end(void *a) { SDL_GPUCommandBuffer *c = a; if (c->rp) { wgpuRenderPassEncoderEnd(c->rp); wgpuRenderPassEncoderRelease(c->rp); c->rp = 0; } }
-void WSDL_EndGPURenderPass(SDL_GPURenderPass *p) { on_gpu(pass_end, p); }
-static void bind_pipe(void *a) { SDL_GPUCommandBuffer *c = ((void **)a)[0]; c->pipe = ((void **)a)[1]; wgpuRenderPassEncoderSetPipeline(c->rp, c->pipe->p); c->res_dirty[0] = c->res_dirty[1] = 1; c->ubo_dirty[0] = c->ubo_dirty[1] = 1; }
-void WSDL_BindGPUGraphicsPipeline(SDL_GPURenderPass *p, SDL_GPUGraphicsPipeline *pipe) { void *x[2] = { p, pipe }; on_gpu(bind_pipe, x); }
+static void pass_end(void *a) { SDL_GPUCommandBuffer *c = *(SDL_GPUCommandBuffer **)a; if (c->rp) { wgpuRenderPassEncoderEnd(c->rp); wgpuRenderPassEncoderRelease(c->rp); c->rp = 0; } }
+void WSDL_EndGPURenderPass(SDL_GPURenderPass *p) { SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; *(SDL_GPUCommandBuffer **)rec(c, pass_end, sizeof c) = c; }
+typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUGraphicsPipeline *p; } PipeBind;
+static void bind_pipe(void *a) { PipeBind *x = a; SDL_GPUCommandBuffer *c = x->c; c->pipe = x->p; if (c->rp) wgpuRenderPassEncoderSetPipeline(c->rp, c->pipe->p); c->res_dirty[0] = c->res_dirty[1] = 1; c->ubo_dirty[0] = c->ubo_dirty[1] = 1; }
+void WSDL_BindGPUGraphicsPipeline(SDL_GPURenderPass *p, SDL_GPUGraphicsPipeline *pipe) { SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; PipeBind *x = rec(c, bind_pipe, sizeof *x); x->c = c; x->p = pipe; }
 typedef struct { SDL_GPUCommandBuffer *c; float v[6]; int kind; } StateArgs;
 static void set_state(void *a) {
 	StateArgs *x = a; SDL_GPUCommandBuffer *c = x->c;
+	if (!c->rp) return;
 	if (x->kind == 0) {   /* viewport, clamped to the target as WebGPU requires */
 		float vx = x->v[0], vy = x->v[1], vw = x->v[2], vh = x->v[3];
 		if (vx < 0) { vw += vx; vx = 0; } if (vy < 0) { vh += vy; vy = 0; }
@@ -706,57 +752,64 @@ static void set_state(void *a) {
 		wgpuRenderPassEncoderSetScissorRect(c->rp, (uint32_t)sx, (uint32_t)sy, (uint32_t)sw, (uint32_t)sh);
 	} else wgpuRenderPassEncoderSetStencilReference(c->rp, (uint32_t)x->v[0]);
 }
-void WSDL_SetGPUViewport(SDL_GPURenderPass *p, const SDL_GPUViewport *v) { StateArgs x = { (SDL_GPUCommandBuffer *)p, { v->x, v->y, v->w, v->h, v->min_depth, v->max_depth }, 0 }; on_gpu(set_state, &x); }
-void WSDL_SetGPUScissor(SDL_GPURenderPass *p, const SDL_Rect *r) { StateArgs x = { (SDL_GPUCommandBuffer *)p, { (float)r->x, (float)r->y, (float)r->w, (float)r->h }, 1 }; on_gpu(set_state, &x); }
-void WSDL_SetGPUStencilReference(SDL_GPURenderPass *p, Uint8 ref) { StateArgs x = { (SDL_GPUCommandBuffer *)p, { ref }, 2 }; on_gpu(set_state, &x); }
+static void state(SDL_GPURenderPass *p, int kind, float a, float b, float cc, float d, float e, float f) {
+	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; StateArgs *x = rec(c, set_state, sizeof *x);
+	x->c = c; x->kind = kind; x->v[0] = a; x->v[1] = b; x->v[2] = cc; x->v[3] = d; x->v[4] = e; x->v[5] = f;
+}
+void WSDL_SetGPUViewport(SDL_GPURenderPass *p, const SDL_GPUViewport *v) { state(p, 0, v->x, v->y, v->w, v->h, v->min_depth, v->max_depth); }
+void WSDL_SetGPUScissor(SDL_GPURenderPass *p, const SDL_Rect *r) { state(p, 1, (float)r->x, (float)r->y, (float)r->w, (float)r->h, 0, 0); }
+void WSDL_SetGPUStencilReference(SDL_GPURenderPass *p, Uint8 ref) { state(p, 2, ref, 0, 0, 0, 0, 0); }
 
-/* bindings are kept on the command buffer (caller's side: plain memory) and made into bind groups at the draw */
-void WSDL_BindGPUVertexSamplers(SDL_GPURenderPass *p, Uint32 first, const SDL_GPUTextureSamplerBinding *b, Uint32 n) {
-	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; for (Uint32 i = 0; i < n && first + i < MAX_SLOTS; i++) c->smp[0][first + i] = b[i]; c->res_dirty[0] = 1;
+/* bindings and uniforms: recorded too, and kept on the command buffer at the replay until a draw makes them bind groups */
+typedef struct { SDL_GPUCommandBuffer *c; int st, kind; Uint32 first, n; SDL_GPUTextureSamplerBinding smp[MAX_SLOTS]; SDL_GPUBuffer *buf[MAX_SLOTS]; } BindArgs;
+static void set_binds(void *a) {
+	BindArgs *x = a; SDL_GPUCommandBuffer *c = x->c;
+	for (Uint32 i = 0; i < x->n && x->first + i < MAX_SLOTS; i++) { if (x->kind) c->sbuf[x->st][x->first + i] = x->buf[i]; else c->smp[x->st][x->first + i] = x->smp[i]; }
+	c->res_dirty[x->st] = 1;
 }
-void WSDL_BindGPUFragmentSamplers(SDL_GPURenderPass *p, Uint32 first, const SDL_GPUTextureSamplerBinding *b, Uint32 n) {
-	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; for (Uint32 i = 0; i < n && first + i < MAX_SLOTS; i++) c->smp[1][first + i] = b[i]; c->res_dirty[1] = 1;
+static void binds(SDL_GPURenderPass *p, int st, int kind, Uint32 first, const SDL_GPUTextureSamplerBinding *smp, SDL_GPUBuffer *const *buf, Uint32 n) {
+	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; BindArgs *x = rec(c, set_binds, sizeof *x);
+	x->c = c; x->st = st; x->kind = kind; x->first = first; x->n = n < MAX_SLOTS ? n : MAX_SLOTS;
+	for (Uint32 i = 0; i < x->n; i++) { if (kind) x->buf[i] = buf[i]; else x->smp[i] = smp[i]; }
 }
-void WSDL_BindGPUVertexStorageBuffers(SDL_GPURenderPass *p, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n) {
-	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; for (Uint32 i = 0; i < n && first + i < MAX_SLOTS; i++) c->sbuf[0][first + i] = b[i]; c->res_dirty[0] = 1;
-}
-void WSDL_BindGPUFragmentStorageBuffers(SDL_GPURenderPass *p, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n) {
-	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; for (Uint32 i = 0; i < n && first + i < MAX_SLOTS; i++) c->sbuf[1][first + i] = b[i]; c->res_dirty[1] = 1;
-}
+void WSDL_BindGPUVertexSamplers(SDL_GPURenderPass *p, Uint32 first, const SDL_GPUTextureSamplerBinding *b, Uint32 n) { binds(p, 0, 0, first, b, 0, n); }
+void WSDL_BindGPUFragmentSamplers(SDL_GPURenderPass *p, Uint32 first, const SDL_GPUTextureSamplerBinding *b, Uint32 n) { binds(p, 1, 0, first, b, 0, n); }
+void WSDL_BindGPUVertexStorageBuffers(SDL_GPURenderPass *p, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n) { binds(p, 0, 1, first, 0, b, n); }
+void WSDL_BindGPUFragmentStorageBuffers(SDL_GPURenderPass *p, Uint32 first, SDL_GPUBuffer *const *b, Uint32 n) { binds(p, 1, 1, first, 0, b, n); }
+typedef struct { SDL_GPUCommandBuffer *c; int st; Uint32 slot, len; uint8_t d[]; } UboArgs;
+static void set_ubo(void *a) { UboArgs *x = a; SDL_GPUCommandBuffer *c = x->c; memcpy(c->ubo[x->st][x->slot], x->d, x->len); c->ubo_len[x->st][x->slot] = x->len; c->ubo_dirty[x->st] = 1; }
 static void push_ubo(SDL_GPUCommandBuffer *c, int st, Uint32 slot, const void *d, Uint32 len) {
 	if (slot >= UBO_SLOTS) return; if (len > UBO_BIND) len = UBO_BIND;
-	memcpy(c->ubo[st][slot], d, len); c->ubo_len[st][slot] = len; c->ubo_dirty[st] = 1;
+	UboArgs *x = rec(c, set_ubo, sizeof *x + len); x->c = c; x->st = st; x->slot = slot; x->len = len; memcpy(x->d, d, len);
 }
 void WSDL_PushGPUVertexUniformData(SDL_GPUCommandBuffer *c, Uint32 slot, const void *d, Uint32 len) { push_ubo(c, 0, slot, d, len); }
 void WSDL_PushGPUFragmentUniformData(SDL_GPUCommandBuffer *c, Uint32 slot, const void *d, Uint32 len) { push_ubo(c, 1, slot, d, len); }
-typedef struct { SDL_GPUBuffer *b; WGPUIndexFormat f; Uint32 off; } IndexBind;
-static void bind_index(void *a) { void **x = a; SDL_GPUCommandBuffer *c = x[0]; IndexBind *ib = x[1]; wgpuRenderPassEncoderSetIndexBuffer(c->rp, ib->b->buf, ib->f, ib->off, ib->b->size - ib->off); }
+typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUBuffer *b; WGPUIndexFormat f; Uint32 off; } IndexBind;
+static void bind_index(void *a) { IndexBind *x = a; if (x->c->rp) wgpuRenderPassEncoderSetIndexBuffer(x->c->rp, x->b->buf, x->f, x->off, x->b->size - x->off); }
 void WSDL_BindGPUIndexBuffer(SDL_GPURenderPass *p, const SDL_GPUBufferBinding *b, SDL_GPUIndexElementSize sz) {
-	IndexBind ib = { b->buffer, sz == SDL_GPU_INDEXELEMENTSIZE_32BIT ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16, b->offset }; void *x[2] = { p, &ib }; on_gpu(bind_index, x);
+	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; IndexBind *x = rec(c, bind_index, sizeof *x);
+	x->c = c; x->b = b->buffer; x->f = sz == SDL_GPU_INDEXELEMENTSIZE_32BIT ? WGPUIndexFormat_Uint32 : WGPUIndexFormat_Uint16; x->off = b->offset;
 }
+
 static void flush_binds(SDL_GPUCommandBuffer *c) {   /* (GPU thread) the bind groups the next draw needs */
 	SDL_GPUGraphicsPipeline *p = c->pipe; if (!p) return;
 	for (int st = 0; st < 2; st++) {
 		if (c->res_dirty[st]) {
 			WGPUBindGroupEntry e[SAMPLER_OFFSET * 2]; int n = 0;
+			int nsmp = 0; for (int k = 0; k < SAMPLER_OFFSET; k++) if (p->res[st][k].kind == B_TEX) nsmp = k + 1;   /* (storage buffers follow the samplers' bindings: usse_spirv.c, SDL_GPU's order) */
 			for (int b = 0; b < SAMPLER_OFFSET * 2; b++) {
 				const BindInfo *r = &p->res[st][b]; if (r->kind == B_NONE || r->kind == B_UNIFORM) continue;
 				WGPUBindGroupEntry x = WGPU_BIND_GROUP_ENTRY_INIT; x.binding = (uint32_t)b;
 				if (r->kind == B_TEX) { SDL_GPUTexture *t = b < MAX_SLOTS ? c->smp[st][b].texture : 0; if (!t) goto skip; x.textureView = t->view; }
 				else if (r->kind == B_SAMPLER) { SDL_GPUSampler *s = b - SAMPLER_OFFSET >= 0 && b - SAMPLER_OFFSET < MAX_SLOTS ? c->smp[st][b - SAMPLER_OFFSET].sampler : 0; if (!s) goto skip; x.sampler = s->s; }
-				else {   /* storage buffers follow the samplers' bindings (usse_spirv.c, SDL_GPU's order) */
-					const SDL_GPUShader *sh = 0; (void)sh; int slot = b - (int)(st == 0 ? 0 : 0);
-					int nsmp = 0; for (int k = 0; k < SAMPLER_OFFSET; k++) if (p->res[st][k].kind == B_TEX) nsmp = k + 1;
-					slot = b - nsmp; SDL_GPUBuffer *sb = slot >= 0 && slot < MAX_SLOTS ? c->sbuf[st][slot] : 0; if (!sb) goto skip;
-					x.buffer = sb->buf; x.offset = 0; x.size = WGPU_WHOLE_SIZE;
-				}
+				else { const int slot = b - nsmp; SDL_GPUBuffer *sb = slot >= 0 && slot < MAX_SLOTS ? c->sbuf[st][slot] : 0; if (!sb) goto skip; x.buffer = sb->buf; x.offset = 0; x.size = WGPU_WHOLE_SIZE; }
 				e[n++] = x;
 				continue;
 			skip: { static int said; if (said++ < 10) fprintf(stderr, "wgpu: draw without its binding %d (stage %d)\n", b, st); }
 				return;
 			}
 			WGPUBindGroupDescriptor d = WGPU_BIND_GROUP_DESCRIPTOR_INIT; d.layout = p->bgl[st * 2]; d.entryCount = (size_t)n; d.entries = e;
-			WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g.dev, &d);
+			WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g.dev, &d); st_binds++;
 			wgpuRenderPassEncoderSetBindGroup(c->rp, (uint32_t)st * 2, bg, 0, 0);
 			wgpuBindGroupRelease(bg);
 			c->res_dirty[st] = 0;
@@ -766,7 +819,8 @@ static void flush_binds(SDL_GPUCommandBuffer *c) {   /* (GPU thread) the bind gr
 			for (uint32_t s = 0; s < p->nubuf[st]; s++) {
 				if (g.ring_at + UBO_BIND > RING_SIZE) { static int said; if (!said++) fprintf(stderr, "wgpu: the uniform ring went round within a command buffer\n"); g.ring_at = 0; }
 				offs[s] = g.ring_at;
-				wgpuQueueWriteBuffer(g.queue, g.ring, g.ring_at, c->ubo[st][s], (c->ubo_len[st][s] + 3u) & ~3u ? (c->ubo_len[st][s] + 3u) & ~3u : 4);
+				const uint32_t len = (c->ubo_len[st][s] + 3u) & ~3u;
+				if (len) wgpuQueueWriteBuffer(g.queue, g.ring, g.ring_at, c->ubo[st][s], len);
 				g.ring_at += UBO_BIND;   /* (256-aligned: the dynamic offset's rule) */
 			}
 			wgpuRenderPassEncoderSetBindGroup(c->rp, (uint32_t)st * 2 + 1, p->ubg[st], p->nubuf[st], offs);
@@ -783,8 +837,12 @@ static void draw(void *a) {
 	if (x->indexed) wgpuRenderPassEncoderDrawIndexed(c->rp, x->n, x->inst, x->first, x->vofs, x->first_inst);
 	else wgpuRenderPassEncoderDraw(c->rp, x->n, x->inst, x->first, x->first_inst);
 }
-void WSDL_DrawGPUPrimitives(SDL_GPURenderPass *p, Uint32 nv, Uint32 ni, Uint32 fv, Uint32 fi) { DrawArgs x = { (SDL_GPUCommandBuffer *)p, nv, ni, fv, fi, 0, 0 }; on_gpu(draw, &x); }
-void WSDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass *p, Uint32 n, Uint32 ni, Uint32 fi, Sint32 vo, Uint32 fin) { DrawArgs x = { (SDL_GPUCommandBuffer *)p, n, ni, fi, fin, vo, 1 }; on_gpu(draw, &x); }
+static void draws(SDL_GPURenderPass *p, Uint32 n, Uint32 inst, Uint32 first, Uint32 first_inst, Sint32 vofs, int indexed) {
+	SDL_GPUCommandBuffer *c = (SDL_GPUCommandBuffer *)p; DrawArgs *x = rec(c, draw, sizeof *x);
+	*x = (DrawArgs){ c, n, inst, first, first_inst, vofs, indexed };
+}
+void WSDL_DrawGPUPrimitives(SDL_GPURenderPass *p, Uint32 nv, Uint32 ni, Uint32 fv, Uint32 fi) { draws(p, nv, ni, fv, fi, 0, 0); }
+void WSDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass *p, Uint32 n, Uint32 ni, Uint32 fi, Sint32 vo, Uint32 fin) { draws(p, n, ni, fi, fin, vo, 1); }
 
 /* ---- blits and mipmaps: a full-screen triangle sampling the source */
 static const char blit_wgsl[] =
@@ -815,9 +873,9 @@ static WGPURenderPipeline blit_pipe(WGPUTextureFormat f) {
 	if (g.nblit < 16) { g.blit_p[g.nblit].f = f; g.blit_p[g.nblit++].p = p; }
 	return p;
 }
-static void blit_one(WGPUCommandEncoder enc, SDL_GPUTexture *src, uint32_t slevel, uint32_t slayer, const float uv[4], SDL_GPUTexture *dst, uint32_t dlevel, uint32_t dlayer,
-                     uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, int linear, int clear, const float cc[4]) {
-	WGPURenderPipeline p = blit_pipe(dst->wfmt);
+static void blit_view(WGPUCommandEncoder enc, SDL_GPUTexture *src, uint32_t slevel, uint32_t slayer, const float uv[4], WGPUTextureView dview, WGPUTextureFormat dfmt,
+                      uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, int linear, int clear, const float cc[4]) {
+	WGPURenderPipeline p = blit_pipe(dfmt);
 	WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT; vd.dimension = WGPUTextureViewDimension_2D; vd.baseMipLevel = slevel; vd.mipLevelCount = 1; vd.baseArrayLayer = slayer; vd.arrayLayerCount = 1;
 	WGPUTextureView sv = wgpuTextureCreateView(src->tex, &vd);
 	WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = 16; bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst; bd.mappedAtCreation = 1;
@@ -826,7 +884,7 @@ static void blit_one(WGPUCommandEncoder enc, SDL_GPUTexture *src, uint32_t sleve
 	e[0].binding = 0; e[0].textureView = sv; e[1].binding = 1; e[1].sampler = g.blit_smp[linear]; e[2].binding = 2; e[2].buffer = ub; e[2].size = 16;
 	WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT; bgd.layout = wgpuRenderPipelineGetBindGroupLayout(p, 0); bgd.entryCount = 3; bgd.entries = e;
 	WGPUBindGroup bg = wgpuDeviceCreateBindGroup(g.dev, &bgd);
-	WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT; ca.view = render_view(dst, dlevel, dlayer);
+	WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT; ca.view = dview;
 	ca.loadOp = clear ? WGPULoadOp_Clear : WGPULoadOp_Load; ca.storeOp = WGPUStoreOp_Store; if (cc) ca.clearValue = (WGPUColor){ cc[0], cc[1], cc[2], cc[3] };
 	WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT; rp.colorAttachmentCount = 1; rp.colorAttachments = &ca;
 	WGPURenderPassEncoder pe = wgpuCommandEncoderBeginRenderPass(enc, &rp);
@@ -836,9 +894,13 @@ static void blit_one(WGPUCommandEncoder enc, SDL_GPUTexture *src, uint32_t sleve
 	wgpuRenderPassEncoderEnd(pe); wgpuRenderPassEncoderRelease(pe);
 	wgpuBindGroupLayoutRelease(bgd.layout); wgpuBindGroupRelease(bg); wgpuTextureViewRelease(sv); wgpuBufferRelease(ub);
 }
-typedef struct { SDL_GPUCommandBuffer *c; const SDL_GPUBlitInfo *b; } BlitArgs;
+static void blit_one(WGPUCommandEncoder enc, SDL_GPUTexture *src, uint32_t slevel, uint32_t slayer, const float uv[4], SDL_GPUTexture *dst, uint32_t dlevel, uint32_t dlayer,
+                     uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh, int linear, int clear, const float cc[4]) {
+	blit_view(enc, src, slevel, slayer, uv, render_view(dst, dlevel, dlayer), dst->wfmt, dx, dy, dw, dh, linear, clear, cc);
+}
+typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUBlitInfo b; } BlitArgs;
 static void blit(void *a) {
-	BlitArgs *x = a; const SDL_GPUBlitInfo *b = x->b; SDL_GPUTexture *s = b->source.texture, *d = b->destination.texture;
+	BlitArgs *x = a; const SDL_GPUBlitInfo *b = &x->b; SDL_GPUTexture *s = b->source.texture, *d = b->destination.texture;
 	if (x->c->rp) { wgpuRenderPassEncoderEnd(x->c->rp); wgpuRenderPassEncoderRelease(x->c->rp); x->c->rp = 0; }
 	const float sw = (float)(s->w >> b->source.mip_level ? s->w >> b->source.mip_level : 1), sh = (float)(s->h >> b->source.mip_level ? s->h >> b->source.mip_level : 1);
 	float uv[4] = { b->source.x / sw, b->source.y / sh, b->source.w / sw, b->source.h / sh };
@@ -848,7 +910,7 @@ static void blit(void *a) {
 	blit_one(x->c->enc, s, b->source.mip_level, b->source.layer_or_depth_plane, uv, d, b->destination.mip_level, b->destination.layer_or_depth_plane,
 	         b->destination.x, b->destination.y, b->destination.w, b->destination.h, b->filter == SDL_GPU_FILTER_LINEAR, b->load_op == SDL_GPU_LOADOP_CLEAR, cc);
 }
-void WSDL_BlitGPUTexture(SDL_GPUCommandBuffer *c, const SDL_GPUBlitInfo *b) { BlitArgs x = { c, b }; on_gpu(blit, &x); }
+void WSDL_BlitGPUTexture(SDL_GPUCommandBuffer *c, const SDL_GPUBlitInfo *b) { BlitArgs *x = rec(c, blit, sizeof *x); x->c = c; x->b = *b; }
 typedef struct { SDL_GPUCommandBuffer *c; SDL_GPUTexture *t; } MipArgs;
 static void mips(void *a) {
 	MipArgs *x = a; SDL_GPUTexture *t = x->t; const float uv[4] = { 0, 0, 1, 1 };
@@ -858,5 +920,81 @@ static void mips(void *a) {
 		blit_one(x->c->enc, t, m - 1, l, uv, t, m, l, 0, 0, w, h, 1, 0, 0);
 	}
 }
-void WSDL_GenerateMipmapsForGPUTexture(SDL_GPUCommandBuffer *c, SDL_GPUTexture *t) { MipArgs x = { c, t }; on_gpu(mips, &x); }
+void WSDL_GenerateMipmapsForGPUTexture(SDL_GPUCommandBuffer *c, SDL_GPUTexture *t) { MipArgs *x = rec(c, mips, sizeof *x); x->c = c; x->t = t; }
+
+/* ---- the frame to the page without a read-back (wgpu_present.js): gfx_gpu.c hands over its finished frame's texture */
+void wsdl_canvas(int w, int h);
+void wsdl_post_frame(WGPUDevice d);
+int wsdl_frame_busy(void);
+static struct { WGPUSurface s; uint32_t w, h; WGPUTextureFormat f; } pres;
+typedef struct { SDL_GPUTexture *t; uint32_t w, h; } PresArgs;
+static void present(void *a) {
+	PresArgs *x = a;
+	if (wsdl_frame_busy()) return;   /* (the last frame isn't on the page yet: this one is dropped) */
+	if (!pres.s || pres.w != x->w || pres.h != x->h) {
+		wsdl_canvas((int)x->w, (int)x->h);
+		if (!pres.s) {
+			WGPUEmscriptenSurfaceSourceCanvasHTMLSelector sel = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT; sel.selector = SV("#wgpu-frame");
+			WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT; sd.nextInChain = &sel.chain;
+			pres.s = wgpuInstanceCreateSurface(g.inst, &sd);
+			WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT; wgpuSurfaceGetCapabilities(pres.s, g.adapter, &caps);
+			pres.f = caps.formatCount ? caps.formats[0] : WGPUTextureFormat_BGRA8Unorm; wgpuSurfaceCapabilitiesFreeMembers(caps);
+		}
+		WGPUSurfaceConfiguration sc = WGPU_SURFACE_CONFIGURATION_INIT; sc.device = g.dev; sc.format = pres.f; sc.usage = WGPUTextureUsage_RenderAttachment;
+		sc.width = x->w; sc.height = x->h; sc.alphaMode = WGPUCompositeAlphaMode_Opaque; sc.presentMode = WGPUPresentMode_Fifo;
+		wgpuSurfaceConfigure(pres.s, &sc); pres.w = x->w; pres.h = x->h;
+	}
+	WGPUSurfaceTexture stx = WGPU_SURFACE_TEXTURE_INIT; wgpuSurfaceGetCurrentTexture(pres.s, &stx);
+	if (!stx.texture) return;
+	WGPUTextureView v = wgpuTextureCreateView(stx.texture, 0);
+	WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g.dev, 0);
+	const float uv[4] = { 0, 0, (float)x->w / (float)x->t->w, (float)x->h / (float)x->t->h };
+	static const float red[4] = { 1, 0, 0, 1 }; const int dbg = getenv("RECOMP_WEB_PRESENT_DEBUG") != 0;
+	blit_view(enc, x->t, 0, 0, uv, v, pres.f, 0, 0, dbg ? x->w / 2 : x->w, x->h, 0, 1, red);   /* (RECOMP_WEB_PRESENT_DEBUG: the left half only, over red) */
+	WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, 0); wgpuQueueSubmit(g.queue, 1, &cmd);
+	wgpuCommandBufferRelease(cmd); wgpuCommandEncoderRelease(enc); wgpuTextureViewRelease(v); wgpuTextureRelease(stx.texture);
+	wsdl_post_frame(g.dev);
+}
+/* the default: the frame copied to a mappable buffer and read back asynchronously -- the game goes on, and the page gets the
+ * frame when the map comes back (a frame finished while one is on its way is dropped) */
+void web_show_rgba(const uint8_t *src, uint32_t w, uint32_t h, uint32_t pitch);   /* window.c */
+static struct { WGPUBuffer b; uint32_t w, h, pitch, size; _Atomic int busy; } rbp;
+static void on_frame_mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *a, void *b) {
+	(void)m; (void)a; (void)b;
+	if (s == WGPUMapAsyncStatus_Success) {
+		const uint8_t *p = wgpuBufferGetConstMappedRange(rbp.b, 0, rbp.size);
+		if (p) web_show_rgba(p, rbp.w, rbp.h, rbp.pitch);
+		wgpuBufferUnmap(rbp.b);
+	}
+	atomic_store(&rbp.busy, 0);
+}
+static void present_rb(void *a) {
+	PresArgs *x = a;
+	if (atomic_load(&rbp.busy) || texel_bytes(x->t->wfmt) != 4) return;
+	const uint32_t pitch = (x->w * 4 + 255u) & ~255u, size = pitch * x->h;
+	if (!rbp.b || rbp.size < size) {
+		if (rbp.b) { wgpuBufferDestroy(rbp.b); wgpuBufferRelease(rbp.b); }
+		WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT; bd.size = size; bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+		rbp.b = wgpuDeviceCreateBuffer(g.dev, &bd);
+	}
+	rbp.w = x->w; rbp.h = x->h; rbp.pitch = pitch; rbp.size = size;
+	WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g.dev, 0);
+	WGPUTexelCopyTextureInfo ti = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT; ti.texture = x->t->tex;
+	WGPUTexelCopyBufferInfo bi = WGPU_TEXEL_COPY_BUFFER_INFO_INIT; bi.buffer = rbp.b; bi.layout.bytesPerRow = pitch; bi.layout.rowsPerImage = x->h;
+	WGPUExtent3D ext = { x->w, x->h, 1 };
+	wgpuCommandEncoderCopyTextureToBuffer(enc, &ti, &bi, &ext);
+	WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, 0); wgpuQueueSubmit(g.queue, 1, &cmd);
+	wgpuCommandBufferRelease(cmd); wgpuCommandEncoderRelease(enc);
+	atomic_store(&rbp.busy, 1);
+	wgpuBufferMapAsync(rbp.b, WGPUMapMode_Read, 0, size, (WGPUBufferMapCallbackInfo){ .mode = WGPUCallbackMode_AllowSpontaneous, .callback = on_frame_mapped });
+}
+/* the frame on the page, from the GPU (gfx_gpu.c's headless present on the web): 1 if it went, 0 for the read-back path.
+ * RECOMP_WEB_PRESENT=canvas: through an OffscreenCanvas instead (no read-back; came out empty in a headless Chromium without a
+ * GPU, untried with one); =0: gfx_gpu.c's own path (the game waits for each frame's read-back) */
+int WSDL_web_present(void *tex, uint32_t w, uint32_t h) {
+	static int mode = -1; if (mode < 0) { const char *e = getenv("RECOMP_WEB_PRESENT"); mode = !e ? 1 : !strcmp(e, "canvas") ? 2 : *e != '0'; }
+	if (!mode || !tex || !g.dev) return 0;
+	PresArgs x = { tex, w, h }; on_gpu(mode == 2 ? present : present_rb, &x);
+	return 1;
+}
 #endif

@@ -327,7 +327,9 @@ def main(argv):
     # libavcodec (FFmpeg): the H.264 decoder behind sceAvcdec* (video.c) and the AAC and MP3 ones behind sceAudiodec* (audiodec.c) -- linked where pkg-config finds it
     # (Homebrew's ffmpeg, a Linux distribution's libavcodec-dev); without it movies fail to start, as before
     AVCODEC = []
-    if WEB: pass   # (no FFmpeg on the web yet: movies fail to start, as the game handles)
+    if WEB:   # FFmpeg's decoders built with Emscripten (runtime/platform/web/setup-ffmpeg.sh), where RECOMP_WEB_FFMPEG points
+        FF = ENV.get("RECOMP_WEB_FFMPEG")
+        if FF and os.path.isfile(os.path.join(FF, "lib", "libavcodec.a")): AVCODEC = ["-DRECOMP_AVCODEC", "-I" + os.path.join(FF, "include"), os.path.join(FF, "lib", "libavcodec.a"), os.path.join(FF, "lib", "libavutil.a")]
     elif LT:   # the toolchain's static FFmpeg (H.264, AAC, MP3), as on Windows
         if os.path.isfile(os.path.join(LT, "ffmpeg", "lib", "libavcodec.a")): AVCODEC = ["-DRECOMP_AVCODEC", "-I" + os.path.join(LT, "ffmpeg", "include"), os.path.join(LT, "ffmpeg", "lib", "libavcodec.a"), os.path.join(LT, "ffmpeg", "lib", "libavutil.a")]
     elif MT:   # the Mac toolchain's static FFmpeg (H.264, AAC, MP3)

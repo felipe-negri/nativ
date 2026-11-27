@@ -1060,7 +1060,9 @@ void window_run(void *(*fn)(void *), void *arg) {
 		 * colour/depth textures and reads them back for RECOMP_SHOT/window_present, neither of
 		 * which needs a window. SDL_GPU itself still needs SDL_INIT_VIDEO initialised. */
 		extern void *gfx_gpu_create_device(void);
+#ifndef __EMSCRIPTEN__   /* (no SDL_GPU on the web: the software backend) */
 		if (SDL_Init(SDL_INIT_VIDEO)) gpu = gfx_gpu_create_device();
+#endif
 		fn(arg);
 		return;
 	}

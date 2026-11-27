@@ -93,7 +93,13 @@ static inline GuestFn recomp_ic_fill(uint64_t *ic, uint32_t t, GuestFn f, uint64
 #define RECOMP_IC_MISS recomp_lookup   /* (a module's generated header points it at recomp_lookup_here) */
 #endif
 
+#ifdef __EMSCRIPTEN__
+/* wasm32: the arena is read modulo 2^32 (runtime/platform/platform_posix.c plat_reserve), so the sum must wrap -- as an
+ * integer add the compiler can't fold a constant address into the load's offset field, which doesn't wrap */
+#define G(a) ((uint8_t *)((uintptr_t)recomp_mem + (uint32_t)(a)))
+#else
 #define G(a) (recomp_mem + (uint32_t)(a))
+#endif
 /* a NANTRAP build (below, at NANCHK) also reports the first store of the default NaN to each place, and the first load of
  * one: most NaNs a game makes are thrown away (a zero vector's length, masked off by its own compare), and an engine that
  * keeps NaN as its "not set" value stores it everywhere; the one that matters is read back as a number */

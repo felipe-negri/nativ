@@ -16,10 +16,29 @@
 #include <execinfo.h>
 #endif
 
+#ifdef __EMSCRIPTEN__
+/* wasm32 has 4 GiB in all, host included, and no sparse reservations: the guest arena is only the span a game touches,
+ * WEB_GUEST_LO..WEB_GUEST_HI read modulo 2^32 -- 0xF8000000 up past the top (the import variables' pages at 0xfff80000)
+ * and on from 0 to 0x98000000 (heap 0x10000000-0x80000000, modules 0x81000000-0x8dxxxxxx): 2.5 GiB taken fresh (zeroed)
+ * from sbrk, with recomp_mem set so G(a) = recomp_mem + a, wrapping as wasm32 pointers do, lands on it unchanged.
+ * shortcut: guest addresses 0x98000000-0xF7FFFFFF land in host memory; a game using them needs another layout.
+ * Only the first call (the arena, main.c) gets memory: the texture watch's tables (guestwatch.c) stay off. */
+#define WEB_GUEST_LO 0xF8000000u
+#define WEB_GUEST_HI 0x98000000u
+void *plat_reserve(size_t bytes) {
+	static int done; (void)bytes;
+	if (done++) return 0;
+	const uint32_t span = WEB_GUEST_HI - WEB_GUEST_LO;   /* (mod 2^32: 0xA0000000) */
+	uint8_t *p = sbrk((intptr_t)(span / 2));   /* (sbrk's increment is signed: two halves, contiguous) */
+	if (p == (void *)-1 || sbrk((intptr_t)(span - span / 2)) == (void *)-1) return 0;
+	return p - WEB_GUEST_LO;
+}
+#else
 void *plat_reserve(size_t bytes) {
 	void *p = mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	return p == MAP_FAILED ? 0 : p;
 }
+#endif
 void plat_thread_name(char *buf, size_t n) { if (!n) return; buf[0] = 0; pthread_getname_np(pthread_self(), buf, n); }
 int plat_protect(void *p, size_t bytes, int writable) { return mprotect(p, bytes, writable < 0 ? PROT_NONE : writable ? PROT_READ | PROT_WRITE : PROT_READ); }
 size_t plat_page_size(void) { long ps = sysconf(_SC_PAGESIZE); return ps > 0 ? (size_t)ps : 4096; }
